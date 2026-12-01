@@ -2,21 +2,8 @@
 
 import { revalidatePath } from "next/cache"
 import { createBucket, createInvoice, updateBucket, acceptInvoice, type ActionState } from "@/app/sandbox/actions"
-import {
-  prepareInvestorTransfer,
-  recordInvestorFunds,
-  submitInvestorWithdrawal,
-  type FundsPreparation,
-  type FundsResult,
-} from "@/portfolio/funds"
 import { createServiceClient } from "@/lib/supabase/service"
-import {
-  loadInvestorBuckets,
-  loadInvestorHistory,
-  loadInvestorPositions,
-  loadInvestorStats,
-} from "./investor-data"
-import { portalSession } from "./session"
+import { actingOrganisation } from "./role-session"
 
 function text(formData: FormData, name: string) {
   const value = formData.get(name)
@@ -24,40 +11,27 @@ function text(formData: FormData, name: string) {
 }
 
 async function investorOrganisation() {
-  const session = await portalSession("investor")
-  if (!session?.organisationId) return { error: "Sign in as an investor." }
-  return { organisationId: session.organisationId }
+  try {
+    const acting = await actingOrganisation("investor")
+    if (!acting) return { error: "Sign in as an investor." }
+    return { organisationId: acting.organisationId }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "The database did not respond." }
+  }
 }
 
 async function sellerOrganisation() {
-  const session = await portalSession("seller")
-  if (!session?.organisationId) return { error: "Sign in as a seller." }
-  return { organisationId: session.organisationId }
+  try {
+    const acting = await actingOrganisation("seller")
+    if (!acting) return { error: "Sign in as a seller." }
+    return { organisationId: acting.organisationId }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : "The database did not respond." }
+  }
 }
 
 function refreshPortals() {
-  revalidatePath("/investor")
-  revalidatePath("/investor/market")
-  revalidatePath("/seller")
-  revalidatePath("/sandbox")
-  revalidatePath("/match")
-}
-
-function refreshFunds(result: FundsResult) {
-  if (result.message || result.recorded) refreshPortals()
-  return result
-}
-
-export async function prepareFunds(kind: string, amount: number): Promise<FundsPreparation> {
-  return prepareInvestorTransfer(kind, amount)
-}
-
-export async function recordFunds(kind: "deposit" | "withdrawal", hash: string): Promise<FundsResult> {
-  return refreshFunds(await recordInvestorFunds(kind, hash))
-}
-
-export async function submitWithdrawal(blob: string): Promise<FundsResult> {
-  return submitInvestorWithdrawal(blob)
+  revalidatePath("/dashboard")
 }
 
 async function ownBucket(organisationId: string, id: string) {
@@ -100,32 +74,6 @@ export async function setPortalBucketStatus(id: string, status: "active" | "paus
   const { error } = await supabase.from("organisation_buckets").update({ status }).eq("id", id)
   if (error) return { error: error.message }
   return { message: status === "paused" ? "Bucket paused." : "Bucket active." }
-}
-
-async function investorPanel<T>(load: (organisationId: string) => Promise<T>): Promise<T | { error: string }> {
-  const investor = await investorOrganisation()
-  if (!investor.organisationId) return { error: investor.error ?? "Sign in as an investor." }
-  try {
-    return await load(investor.organisationId)
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "The database did not respond." }
-  }
-}
-
-export async function loadInvestorBucketsPanel() {
-  return investorPanel(loadInvestorBuckets)
-}
-
-export async function loadInvestorPositionsPanel() {
-  return investorPanel(loadInvestorPositions)
-}
-
-export async function loadInvestorHistoryPanel() {
-  return investorPanel(loadInvestorHistory)
-}
-
-export async function loadInvestorStatsPanel() {
-  return investorPanel(loadInvestorStats)
 }
 
 export async function deletePortalBucket(id: string): Promise<ActionState> {

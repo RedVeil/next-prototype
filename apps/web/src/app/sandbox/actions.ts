@@ -1,29 +1,10 @@
 "use server"
 
-import { revalidatePath } from "next/cache"
 import { loadCatalogue } from "@/app/match/load"
 import { runMatch } from "@/app/match/match"
 import { frankfurterRate } from "@/app/match/rate"
 import { invoiceScore } from "@/app/risk/score"
 import { createServiceClient } from "@/lib/supabase/service"
-import {
-  changeMultisigDeposits,
-  changeMultisigSigners,
-  finishOrgMultisig,
-  prepareCentralMultisig,
-  prepareOrgMultisig,
-  trustBotRlusd,
-  trustMultisigRlusd,
-  type DepositChange,
-  type FundingPayment,
-  type LedgerChange,
-  type SignerChange,
-} from "./ledger"
-import { isValidClassicAddress } from "xrpl"
-import { repaySoldInvoice } from "@/sale/repay"
-import { anyoneCanSend } from "./types"
-
-export type { FundingPayment }
 
 export type ActionState = { error?: string; message?: string } | null
 
@@ -237,7 +218,6 @@ export async function createOrganisation(
   const extraError = await saveOrganisationExtras(supabase, organisation.id as string, read.input)
   if (extraError) return { error: extraError }
 
-  revalidatePath("/sandbox")
   return { message: `Saved ${read.input.legalName}.` }
 }
 
@@ -265,7 +245,6 @@ export async function updateOrganisation(
   const extraError = await saveOrganisationExtras(supabase, id, read.input)
   if (extraError) return { error: extraError }
 
-  revalidatePath("/sandbox")
   return { message: `Saved ${read.input.legalName}.` }
 }
 
@@ -286,148 +265,6 @@ function readUser(formData: FormData) {
     return { error: "XRPL address is too long." }
   }
   return { input: { username, login, role, organisationId, address } }
-}
-
-export async function prepareMultisig(
-  formData: FormData,
-): Promise<ActionState & { multisigId?: string; payment?: FundingPayment; botPayment?: FundingPayment }> {
-  const kind = text(formData, "multisig_type") || "organisation"
-  const prepared =
-    kind === "organisation"
-      ? await prepareOrgMultisig(
-          createServiceClient(),
-          text(formData, "organisation_id"),
-          formData
-            .getAll("identity_id")
-            .filter((value): value is string => typeof value === "string" && value.length > 0),
-        )
-      : await prepareCentralMultisig(createServiceClient(), kind, text(formData, "signer_address"))
-  if (prepared.error || !prepared.multisigId || !prepared.payment) {
-    return { error: prepared.error ?? "The multisig could not be prepared." }
-  }
-  if (kind !== "governance" && !prepared.botPayment) {
-    return { error: prepared.error ?? "The multisig could not be prepared." }
-  }
-  revalidatePath("/sandbox")
-  return { multisigId: prepared.multisigId, payment: prepared.payment, botPayment: prepared.botPayment }
-}
-
-export async function finishMultisig(multisigId: string): Promise<ActionState & { needsFunding?: FundingPayment }> {
-  const finished = await finishOrgMultisig(createServiceClient(), multisigId)
-  if (finished.needsFunding) return { needsFunding: finished.needsFunding }
-  if (finished.error) return { error: finished.error }
-  revalidatePath("/sandbox")
-  return { message: finished.message }
-}
-
-function listed(formData: FormData, name: string) {
-  return [
-    ...new Set(
-      formData
-        .getAll(name)
-        .filter((value): value is string => typeof value === "string")
-        .map((value) => value.trim())
-        .filter(Boolean),
-    ),
-  ]
-}
-
-function wholeNumber(value: string) {
-  if (!/^\d+$/.test(value)) return null
-  const parsed = Number(value)
-  return parsed >= 1 ? parsed : null
-}
-
-function readSignerChange(formData: FormData): { error: string } | { input: SignerChange } {
-  const multisigId = text(formData, "multisig_id")
-  const quorum = wholeNumber(text(formData, "quorum"))
-  if (!quorum) return { error: "Quorum must be at least 1." }
-  const addresses = listed(formData, "signer_address")
-  const extra = text(formData, "extra_address")
-  if (extra) addresses.push(extra)
-  const unique = [...new Set(addresses)]
-  if (unique.some((address) => !isValidClassicAddress(address))) {
-    return { error: "Every signer needs a classic XRPL address." }
-  }
-  const signers = []
-  for (const address of unique) {
-    const raw = text(formData, `weight_${address}`) || (address === extra ? text(formData, "extra_weight") : "") || "1"
-    const weight = wholeNumber(raw)
-    if (!weight) return { error: "Each signer weight must be at least 1." }
-    signers.push({ address, weight })
-  }
-  return {
-    input: {
-      multisigId,
-      quorum,
-      signers,
-      walletAddress: text(formData, "wallet_address"),
-    },
-  }
-}
-
-function readDepositChange(formData: FormData): { error: string } | { input: DepositChange } {
-  const allowAnyone = formData.get("allow_anyone") === "yes"
-  const addresses = listed(formData, "sender_address")
-  const extra = text(formData, "extra_sender")
-  if (extra) addresses.push(extra)
-  const unique = [...new Set(addresses)].filter((address) => address !== anyoneCanSend)
-  if (!allowAnyone && unique.some((address) => !isValidClassicAddress(address))) {
-    return { error: "Every sender needs a classic XRPL address." }
-  }
-  return {
-    input: {
-      multisigId: text(formData, "multisig_id"),
-      allowAnyone,
-      addresses: allowAnyone ? [] : unique,
-      walletAddress: text(formData, "wallet_address"),
-    },
-  }
-}
-
-type ChangeResult = ActionState & { transactions?: LedgerChange["transactions"] }
-
-function changed(result: LedgerChange): ChangeResult {
-  if (result.error) return { error: result.error }
-  if (result.transactions) return { transactions: result.transactions }
-  revalidatePath("/sandbox")
-  return { message: result.message }
-}
-
-export async function updateMultisigSigners(formData: FormData): Promise<ChangeResult> {
-  const read = readSignerChange(formData)
-  if (!("input" in read)) return read
-  return changed(await changeMultisigSigners(createServiceClient(), read.input))
-}
-
-export async function submitMultisigSigners(formData: FormData, blobs: string[]): Promise<ChangeResult> {
-  const read = readSignerChange(formData)
-  if (!("input" in read)) return read
-  return changed(await changeMultisigSigners(createServiceClient(), read.input, blobs))
-}
-
-export async function updateMultisigDeposits(formData: FormData): Promise<ChangeResult> {
-  const read = readDepositChange(formData)
-  if (!("input" in read)) return read
-  return changed(await changeMultisigDeposits(createServiceClient(), read.input))
-}
-
-export async function submitMultisigDeposits(formData: FormData, blobs: string[]): Promise<ChangeResult> {
-  const read = readDepositChange(formData)
-  if (!("input" in read)) return read
-  return changed(await changeMultisigDeposits(createServiceClient(), read.input, blobs))
-}
-
-export async function trustMultisig(multisigId: string, walletAddress: string): Promise<ChangeResult> {
-  return changed(await trustMultisigRlusd(createServiceClient(), multisigId, walletAddress))
-}
-
-export async function submitMultisigTrust(multisigId: string, walletAddress: string, blobs: string[]): Promise<ChangeResult> {
-  return changed(await trustMultisigRlusd(createServiceClient(), multisigId, walletAddress, blobs))
-}
-
-export async function trustBot(botId: string): Promise<ChangeResult> {
-  return changed(await trustBotRlusd(createServiceClient(), botId))
 }
 
 export async function createUser(
@@ -458,7 +295,6 @@ export async function createUser(
     .insert({ member_id: member.id, role })
   if (roleError) return { error: roleError.message }
 
-  revalidatePath("/sandbox")
   return { message: `Linked ${username} as ${role}.` }
 }
 
@@ -504,7 +340,6 @@ export async function updateUser(
     .insert({ member_id: member.id, role })
   if (roleError) return { error: roleError.message }
 
-  revalidatePath("/sandbox")
   return { message: `Saved ${username}.` }
 }
 
@@ -542,7 +377,6 @@ export async function setFunds(
   })
   if (error) return { error: error.message }
 
-  revalidatePath("/sandbox")
   return { message: `Available is ${available} RLUSD and the portfolio is ${portfolio} RLUSD.` }
 }
 
@@ -721,8 +555,6 @@ export async function createInvoice(
   )
   if (lineError) return { error: lineError }
 
-  revalidatePath("/sandbox")
-  revalidatePath("/match")
   return { message: `Saved invoice ${input.documentId}.` }
 }
 
@@ -772,8 +604,6 @@ export async function updateInvoice(
   )
   if (lineError) return { error: lineError }
 
-  revalidatePath("/sandbox")
-  revalidatePath("/match")
   return { message: `Saved invoice ${input.documentId}.` }
 }
 
@@ -967,8 +797,6 @@ export async function createBucket(
   const featureError = await saveBucketFeatures(supabase, bucket.id as string, read.input.featureChoices)
   if (featureError) return { error: featureError }
 
-  revalidatePath("/sandbox")
-  revalidatePath("/match")
   return { message: `Saved bucket ${read.input.name}.` }
 }
 
@@ -991,8 +819,6 @@ export async function updateBucket(
   const featureError = await saveBucketFeatures(supabase, id, read.input.featureChoices)
   if (featureError) return { error: featureError }
 
-  revalidatePath("/sandbox")
-  revalidatePath("/match")
   return { message: `Saved bucket ${read.input.name}.` }
 }
 
@@ -1011,8 +837,6 @@ export async function updateMatching(
       buckets: catalogue.buckets,
     })
     const priced = outcomes.filter((item) => item.eligible.length > 0).length
-    revalidatePath("/sandbox")
-    revalidatePath("/match")
     return { message: `Listed eligible buckets for ${priced} invoices.` }
   } catch (error) {
     return { error: error instanceof Error ? error.message : "Matching did not run." }
@@ -1028,17 +852,7 @@ export async function acceptInvoice(
 
 export async function repayInvoice(
   _state: ActionState,
-  formData: FormData,
+  _formData: FormData,
 ): Promise<ActionState> {
-  const invoiceId = text(formData, "invoice_id")
-  if (!invoiceId) return { error: "Choose an invoice." }
-
-  const result = await repaySoldInvoice(createServiceClient(), invoiceId)
-  if (!result.error) {
-    revalidatePath("/sandbox")
-    revalidatePath("/match")
-    revalidatePath("/investor")
-    revalidatePath("/seller")
-  }
-  return result
+  return { error: "Repayment is not available." }
 }

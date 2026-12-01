@@ -1,4 +1,5 @@
-import Link from "next/link"
+"use client"
+
 import type { CompanyProfile, CompanyRole } from "./market-data"
 import { InvoiceStatsGrid, InvoiceTable, joinList, ProductTable } from "./market-present"
 
@@ -26,14 +27,14 @@ function RoleBlock({
   )
 }
 
-export function CompanyProfileView({ profile }: { profile: CompanyProfile }) {
+export function CompanyProfileView({ profile, onBack }: { profile: CompanyProfile; onBack: () => void }) {
   const org = profile.organisation
   return (
-    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-6 py-8">
-      <Link href="/investor/market" className="text-sm font-medium text-neutral-900 underline">
+    <div>
+      <button type="button" onClick={onBack} className="text-sm font-medium text-neutral-900 underline">
         Market
-      </Link>
-      <h1 className="mt-3 text-2xl font-semibold tracking-tight text-neutral-900">{org.legalName}</h1>
+      </button>
+      <h2 className="mt-3 text-2xl font-semibold tracking-tight text-neutral-900">{org.legalName}</h2>
       <p className="mt-2 max-w-3xl text-sm leading-relaxed text-neutral-600">
         {org.description.trim() || "No description."}
       </p>
@@ -72,6 +73,6 @@ export function CompanyProfileView({ profile }: { profile: CompanyProfile }) {
         role={profile.obligor}
         rate={profile.usdRate}
       />
-    </main>
+    </div>
   )
 }

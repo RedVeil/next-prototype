@@ -1,6 +1,7 @@
 import { sign } from "ripple-keypairs"
 import { isRlusdCurrency, RLUSD_CURRENCY, RLUSD_ISSUER, rlusdValue } from "../ledger/rlusd"
 import { xrplSourceTag } from "../ledger/source-tag"
+import { SUBMISSION_MARGIN_LEDGERS } from "../auction/tx"
 import {
   BatchFlags,
   Client,
@@ -234,7 +235,7 @@ export async function prepareSale(input: {
     Flags: BatchFlags.tfAllOrNothing,
     Sequence: seller.sequence,
     Fee: String(feeDrops),
-    LastLedgerSequence: Number(ledger.result.ledger_index) + 20,
+    LastLedgerSequence: Number(ledger.result.ledger_index) + SUBMISSION_MARGIN_LEDGERS,
     RawTransactions: raw,
     SourceTag: xrplSourceTag(),
   } as Batch
@@ -244,7 +245,7 @@ export async function prepareSale(input: {
     mptIssuanceId: issuanceId,
     innerHashes: raw.map((item) => hashes.hashSignedTx(encode(item.RawTransaction as never))),
     sequences: { sellerOuter: seller.sequence, sellerInners, investorInners },
-    lastLedger: Number(ledger.result.ledger_index) + 20,
+    lastLedger: Number(ledger.result.ledger_index) + SUBMISSION_MARGIN_LEDGERS,
   }
 }
 
@@ -339,7 +340,7 @@ export async function prepareRepayment(input: {
     Flags: BatchFlags.tfAllOrNothing,
     Sequence: repayment.sequence,
     Fee: String(feeDrops),
-    LastLedgerSequence: Number(ledger.result.ledger_index) + 20,
+    LastLedgerSequence: Number(ledger.result.ledger_index) + SUBMISSION_MARGIN_LEDGERS,
     RawTransactions: raw,
     SourceTag: xrplSourceTag(),
   } as Batch
@@ -347,7 +348,7 @@ export async function prepareRepayment(input: {
   return {
     tx,
     innerHashes: raw.map((item) => hashes.hashSignedTx(encode(item.RawTransaction as never))),
-    lastLedger: Number(ledger.result.ledger_index) + 20,
+    lastLedger: Number(ledger.result.ledger_index) + SUBMISSION_MARGIN_LEDGERS,
   }
 }
 

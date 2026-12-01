@@ -87,6 +87,7 @@ export async function openLedgerFee(client: Client) {
 
 export async function validatedLedger(client: Client) {
   const ledger = await client.request({ command: "ledger", ledger_index: "validated" })
+  console.log("ledger", ledger)
   return Number(ledger.result.ledger_index)
 }
 
@@ -145,6 +146,12 @@ export async function waitForValidation(client: Client, hash: string) {
 }
 
 export async function issuanceOutstanding(client: Client, issuanceId: string) {
+  const outstanding = await issuanceOutstandingIfPresent(client, issuanceId)
+  if (outstanding === null) throw new AuctionFailure("The existing MPT could not be read.")
+  return outstanding
+}
+
+export async function issuanceOutstandingIfPresent(client: Client, issuanceId: string): Promise<number | null> {
   try {
     const response = (await client.request({
       command: "ledger_entry",
@@ -158,8 +165,63 @@ export async function issuanceOutstanding(client: Client, issuanceId: string) {
     return amount
   } catch (error) {
     if (error instanceof AuctionFailure) throw error
+    if (rippledCode(error) === "entryNotFound") return null
     throw new AuctionFailure("The existing MPT could not be read.")
   }
+}
+
+export async function accountTicketSequences(client: Client, account: string) {
+  const sequences = new Set<number>()
+  let marker: unknown
+  do {
+    const page = await client.request({
+      command: "account_objects",
+      account,
+      ledger_index: "validated",
+      type: "ticket",
+      limit: 200,
+      ...(marker ? { marker: marker as never } : {}),
+    })
+    for (const entry of page.result.account_objects) {
+      if ("TicketSequence" in entry && typeof entry.TicketSequence === "number") sequences.add(entry.TicketSequence)
+    }
+    marker = page.result.marker
+  } while (marker)
+  return sequences
+}
+
+const MPT_CAN_TRADE = 0x00000010
+
+export async function issuanceCanTrade(client: Client, issuanceId: string) {
+  try {
+    const response = (await client.request({
+      command: "ledger_entry",
+      ledger_index: "validated",
+      mpt_issuance: issuanceId,
+    } as never)) as { result: { node?: { Flags?: number } } }
+    const flags = response.result.node?.Flags
+    if (typeof flags !== "number") throw new AuctionFailure("The existing MPT flags could not be read.")
+    return (flags & MPT_CAN_TRADE) !== 0
+  } catch (error) {
+    if (error instanceof AuctionFailure) throw error
+    throw new AuctionFailure("The existing MPT could not be read.")
+  }
+}
+
+export async function offerIsOpen(client: Client, account: string, sequence: number) {
+  let marker: unknown
+  do {
+    const page = await client.request({
+      command: "account_offers",
+      account,
+      ledger_index: "validated",
+      limit: 400,
+      ...(marker ? { marker: marker as never } : {}),
+    })
+    if ((page.result.offers ?? []).some((offer) => offer.seq === sequence)) return true
+    marker = page.result.marker
+  } while (marker)
+  return false
 }
 
 export async function holderHasMpt(client: Client, account: string, issuanceId: string) {

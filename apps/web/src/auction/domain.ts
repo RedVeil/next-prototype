@@ -3,14 +3,17 @@ import { loadCatalogue } from "../app/match/load"
 import { daysUntilDue, listEligibleBuckets } from "../app/match/match"
 import { frankfurterRate } from "../app/match/rate"
 import { withClient } from "../app/sandbox/ledger"
+import { actingAccount, organisationWallet } from "../ledger/organisation-account"
 import { createServiceClient } from "../lib/supabase/service"
 import { decode, encode } from "xrpl"
 import {
+  accountTicketSequences,
   AuctionFailure,
   holderHasMpt,
   innerHashes,
   issuanceFromValidated,
   issuanceOutstanding,
+  issuanceOutstandingIfPresent,
   openLedgerFee,
   readAccount,
   readTx,
@@ -22,25 +25,26 @@ import {
   waitForValidation,
 } from "./ledger"
 import { auctionHours, bidIsFunded, cents, DEFAULT_AUCTION_HOURS, FX_SOURCE, quoteInvoice, rankBids, rlusdCentsFromProceeds } from "./price"
-import { OUTER_POOL_CAP } from "./tickets"
 import {
   attachBatchSigner,
-  buildBidBatch,
-  buildHolderAuthorize,
+  AUCTION_TICKET_COUNT,
+  buildCloseTransactions,
   buildSequenceCancel,
   buildSetupTransactions,
+  buildTransferBatch,
   forSellerSignature,
   innerPaymentKinds,
   ledgerForDeadline,
+  SUBMISSION_MARGIN_LEDGERS,
+  ticketsFromInner,
 } from "./tx"
-import { payloadHash, SignatureRejection, verifyBatchAuthorization, verifyWalletSignature, type BatchAuthorization, type WalletSignPayload } from "./verify"
+import { payloadHash, SignatureRejection, verifyBatchAuthorization, verifyWalletSignature, type WalletSignPayload } from "./verify"
 import { mptIssuanceId, transactionResult } from "../sale/batch"
 
 type Service = ReturnType<typeof createServiceClient>
 type Row = Record<string, unknown>
 
 const OPEN_ROUND = ["setup_pending", "open", "accepting", "submitted"]
-const OPEN_ORDER = ["queued", "preparing", "submitted", "accepting", "unknown"]
 
 function fail(error: unknown, fallback: string) {
   if (error instanceof AuctionFailure || error instanceof SignatureRejection) return error.message
@@ -61,35 +65,7 @@ function stamp() {
 }
 
 async function organisationParty(supabase: Service, organisationId: string, identityId: string) {
-  const [identity, multisig] = await Promise.all([
-    supabase.from("identities").select("xrpl_address").eq("id", identityId).maybeSingle(),
-    supabase
-      .from("multisigs")
-      .select("id, address, status, quorum")
-      .eq("organisation_id", organisationId)
-      .eq("type", "org")
-      .maybeSingle(),
-  ])
-  if (identity.error) throw new Error(identity.error.message)
-  if (multisig.error) throw new Error(multisig.error.message)
-  const wallet = typeof identity.data?.xrpl_address === "string" ? identity.data.xrpl_address : ""
-  if (!isValidClassicAddress(wallet)) throw new AuctionFailure("Set an XRPL address on this user before signing.")
-  const address = typeof multisig.data?.address === "string" ? multisig.data.address : ""
-  const status = multisig.data?.status
-  if (!multisig.data || !isValidClassicAddress(address) || (status !== "live" && status !== "paused")) {
-    throw new AuctionFailure("This organisation has no multisig.")
-  }
-  const signer = await supabase
-    .from("org_multisig_signers")
-    .select("weight")
-    .eq("multisig_id", multisig.data.id as string)
-    .eq("address", wallet)
-    .maybeSingle()
-  if (signer.error) throw new Error(signer.error.message)
-  if (asNumber(signer.data?.weight) < asNumber(multisig.data.quorum)) {
-    throw new AuctionFailure("The connected wallet cannot meet the quorum.")
-  }
-  return { wallet, account: address, multisigId: multisig.data.id as string }
+  return actingAccount(supabase, organisationId, identityId)
 }
 
 async function sellerDuration(supabase: Service, organisationId: string) {
@@ -130,6 +106,21 @@ function batchFee(unit: number, innerCount: number) {
   return String(unit * (2 + innerCount + 2))
 }
 
+function watchFromBlobs(blobs: string[]) {
+  const hashes = blobs.map((blob) => signedHash(blob))
+  let lastLedger: number | null = null
+  for (const blob of blobs) {
+    try {
+      const tx = decode(blob) as { LastLedgerSequence?: unknown }
+      if (typeof tx.LastLedgerSequence !== "number") continue
+      lastLedger = lastLedger === null ? tx.LastLedgerSequence : Math.min(lastLedger, tx.LastLedgerSequence)
+    } catch {
+      // Keep watching with the hashes we already have.
+    }
+  }
+  return { hashes, lastLedger }
+}
+
 export async function setAuctionDuration(organisationId: string, hours: number) {
   try {
     const duration = auctionHours(hours)
@@ -167,16 +158,23 @@ export async function openRound(organisationId: string, identityId: string, invo
       .in("status", OPEN_ROUND)
       .maybeSingle()
     if (existing.error) return { error: existing.error.message }
-    if (existing.data?.status === "setup_pending") {
-      const transactions = (existing.data.setup_unsigned as { transactions?: unknown } | null)?.transactions
-      if (existing.data.setup_signed) return recordSetup(organisationId, identityId, existing.data.id as string, [])
-      return {
-        roundId: existing.data.id as string,
-        transactions: Array.isArray(transactions) ? transactions : [],
-        message: "Sign the auction setup.",
+    const pendingId = existing.data?.status === "setup_pending" ? (existing.data.id as string) : null
+    if (pendingId) {
+      if (existing.data?.setup_signed) {
+        const finished = await recordSetup(organisationId, identityId, pendingId, [])
+        return { ...finished, roundId: pendingId }
       }
+      const stored = storedTransactions(existing.data?.setup_unsigned)
+      if (stored.length === 1) {
+        const current = await withClient((client) => validatedLedger(client))
+        const last = closeLastLedger(stored)
+        if (last !== null && last > current) {
+          return { roundId: pendingId, transactions: stored, message: "Sign the auction setup." }
+        }
+      }
+    } else if (existing.data) {
+      return { error: "This invoice already has an auction." }
     }
-    if (existing.data) return { error: "This invoice already has an auction." }
 
     const party = await organisationParty(supabase, organisationId, identityId)
     const duration = await sellerDuration(supabase, organisationId)
@@ -184,8 +182,7 @@ export async function openRound(organisationId: string, identityId: string, invo
     const ignored = await ignoredInvestors(supabase, invoiceId)
     const invited = eligible.filter((bucket) => !ignored.has(bucket.organisationId))
     if (invited.length === 0) return { error: "No eligible bucket can be invited." }
-    const outerCount = Math.min(OUTER_POOL_CAP, invited.length)
-    const bucketIds = invited.slice(0, outerCount).map((bucket) => bucket.bucketId)
+    const bucketIds = invited.map((bucket) => bucket.bucketId)
 
     const prepared = await withClient(async (client) => {
       const account = await readAccount(client, party.account, "seller")
@@ -194,23 +191,22 @@ export async function openRound(organisationId: string, identityId: string, invo
       const reserve = await reserves(client)
       const reuse = typeof row.mpt_issuance_id === "string" && /^[0-9A-Fa-f]{48}$/.test(row.mpt_issuance_id)
       if (reuse) {
-        const outstanding = await issuanceOutstanding(client, String(row.mpt_issuance_id))
+        const issuanceId = String(row.mpt_issuance_id)
+        const outstanding = await issuanceOutstanding(client, issuanceId)
         if (outstanding !== 0) throw new AuctionFailure("This invoice's MPT is already outstanding.")
       }
       const needsTrust = account.rlusdLimitCents === null
-      const fee = feeFor(unit)
+      console.log("ledger open", ledger)
       const setup = buildSetupTransactions({
         seller: party.account,
-        signer: party.wallet,
         accountSequence: account.sequence,
         needsTrust,
-        outerCount,
         reuseIssuance: reuse,
-        fee,
-        lastLedger: ledger + 20,
+        unit,
+        lastLedger: ledger + SUBMISSION_MARGIN_LEDGERS,
       })
-      const extra = (needsTrust ? 1 : 0) + setup.sequences.ticketCount + (reuse ? 0 : 1)
-      const feeDrops = Number(fee) * setup.transactions.length
+      const extra = AUCTION_TICKET_COUNT + (needsTrust ? 1 : 0) + (reuse ? 0 : 1)
+      const feeDrops = setup.transactions.reduce((sum, tx) => sum + Number(tx.Fee), 0)
       if (!reserveCovers(account.balanceDrops, account.ownerCount, extra, reserve.base, reserve.increment, feeDrops)) {
         throw new AuctionFailure("The seller multisig does not have the XRP reserve for this auction.")
       }
@@ -222,6 +218,36 @@ export async function openRound(organisationId: string, identityId: string, invo
       }
     })
 
+    const setupUnsigned = {
+      transactions: prepared.setup.transactions,
+      sequences: prepared.setup.sequences,
+      bucketIds,
+      reuseIssuanceId: prepared.reuseIssuanceId,
+      signer: prepared.signer,
+    }
+    if (pendingId) {
+      const updated = await supabase
+        .from("auction_rounds")
+        .update({
+          seller_account: prepared.seller,
+          setup_unsigned: setupUnsigned,
+          updated_at: stamp(),
+        })
+        .eq("id", pendingId)
+        .eq("status", "setup_pending")
+        .is("setup_signed", null)
+        .select("id")
+      if (updated.error) return { error: updated.error.message }
+      if (!updated.data?.length) {
+        const finished = await recordSetup(organisationId, identityId, pendingId, [])
+        return { ...finished, roundId: pendingId }
+      }
+      return {
+        roundId: pendingId,
+        transactions: prepared.setup.transactions,
+        message: "Sign the auction setup.",
+      }
+    }
     const inserted = await supabase
       .from("auction_rounds")
       .insert({
@@ -230,13 +256,7 @@ export async function openRound(organisationId: string, identityId: string, invo
         status: "setup_pending",
         duration_hours: duration,
         seller_account: prepared.seller,
-        setup_unsigned: {
-          transactions: prepared.setup.transactions,
-          sequences: prepared.setup.sequences,
-          bucketIds,
-          reuseIssuanceId: prepared.reuseIssuanceId,
-          signer: prepared.signer,
-        },
+        setup_unsigned: setupUnsigned,
       })
       .select("id")
       .single()
@@ -251,7 +271,12 @@ export async function openRound(organisationId: string, identityId: string, invo
   }
 }
 
-export async function recordSetup(organisationId: string, identityId: string, roundId: string, payloads: WalletSignPayload[]) {
+async function sellerAccount(supabase: Service, organisationId: string, fallback: string) {
+  if (fallback && isValidClassicAddress(fallback)) return fallback
+  return organisationWallet(supabase, organisationId)
+}
+
+export async function recordSetup(organisationId: string, identityId: string | null, roundId: string, payloads: WalletSignPayload[]) {
   try {
     const supabase = createServiceClient()
     const round = await ownedRound(supabase, organisationId, roundId)
@@ -264,10 +289,16 @@ export async function recordSetup(organisationId: string, identityId: string, ro
       signer?: string
     }
     const unsigned = stored.transactions ?? []
-    const party = await organisationParty(supabase, organisationId, identityId)
     let blobs = Array.isArray(round.setup_signed) ? (round.setup_signed as string[]) : []
-    if (blobs.length === 0) {
+    let account =
+      typeof round.seller_account === "string" && round.seller_account
+        ? round.seller_account
+        : await sellerAccount(supabase, organisationId, "")
+    if (round.setup_signed == null) {
+      if (!identityId) return { error: "Sign the auction setup." }
       if (payloads.length !== unsigned.length) return { error: "Sign every setup transaction." }
+      const party = await organisationParty(supabase, organisationId, identityId)
+      account = party.account
       blobs = payloads.map((payload, index) => {
         const expected = unsigned[index]
         const verified = verifyWalletSignature(payload, {
@@ -287,6 +318,8 @@ export async function recordSetup(organisationId: string, identityId: string, ro
         .select("id")
       if (saved.error) return { error: saved.error.message }
       if (!saved.data?.length) return recordSetup(organisationId, identityId, roundId, [])
+    } else {
+      account = await sellerAccount(supabase, organisationId, account)
     }
 
     const results = await withClient(async (client) => {
@@ -294,8 +327,9 @@ export async function recordSetup(organisationId: string, identityId: string, ro
       for (const blob of blobs) submitted.push(await submitIdentical(client, blob))
       return submitted
     })
+    const watch = watchFromBlobs(blobs)
     if (results.some((result) => result.kind === "unknown" || result.kind === "pending")) {
-      return { message: "Setup is signed. Waiting for the ledger.", pending: true }
+      return { message: "Setup is signed. Waiting for the ledger.", pending: true, ...watch }
     }
     const failed = results.find((result) => result.kind === "failed")
     if (failed && failed.kind === "failed") {
@@ -308,49 +342,91 @@ export async function recordSetup(organisationId: string, identityId: string, ro
     }
 
     const validatedResults = results.flatMap((result) => (result.kind === "validated" ? [result] : []))
-    if (validatedResults.length !== results.length) return { message: "Setup is signed. Waiting for the ledger.", pending: true }
+    if (validatedResults.length !== results.length) {
+      return { message: "Setup is signed. Waiting for the ledger.", pending: true, ...watch }
+    }
     const validated = await withClient(async (client) => {
       const txs = []
       for (const result of validatedResults) {
         const waited = result.tx ?? (await waitForValidation(client, result.hash))
         if (!waited || transactionResult(waited) !== "tesSUCCESS") {
-          throw new AuctionFailure("Setup is signed. Waiting for the ledger.")
+          return null
         }
         txs.push(waited)
       }
       return txs
     })
+    if (!validated) return { message: "Setup is signed. Waiting for the ledger.", pending: true, ...watch }
 
-    const ticketTx = validated.find((tx) => (tx.tx_json as { TransactionType?: string } | undefined)?.TransactionType === "TicketCreate")
-    const createTx = validated.find(
-      (tx) => (tx.tx_json as { TransactionType?: string } | undefined)?.TransactionType === "MPTokenIssuanceCreate",
-    )
-    const ticketJson = ticketTx?.tx_json as { Sequence?: number; TicketCount?: number } | undefined
-    if (!ticketJson || typeof ticketJson.Sequence !== "number" || typeof ticketJson.TicketCount !== "number") {
-      return { error: "The ticket create did not validate." }
+    // The outer batch is tesSUCCESS even when an inner transaction does not apply.
+    const applied = await withClient(async (client) => {
+      const rows: { meta?: unknown; tx_json?: unknown }[] = []
+      for (const tx of validated) {
+        if (ledgerTransactionType(tx) !== "Batch") rows.push(tx)
+      }
+      for (const blob of blobs) {
+        for (const hash of innerHashes(blob)) {
+          const inner = await waitForValidation(client, hash)
+          const result = inner ? transactionResult(inner) : null
+          if (!inner?.validated || result !== "tesSUCCESS") {
+            return {
+              rows: null,
+              error: result ? `The auction setup result was ${result}.` : "The auction setup did not apply.",
+            }
+          }
+          rows.push(inner)
+        }
+      }
+      return { rows, error: null }
+    })
+    if (!applied?.rows) {
+      const reason = applied?.error ?? "The auction setup did not apply."
+      await supabase
+        .from("auction_rounds")
+        .update({ status: "failed", failure_reason: reason, updated_at: stamp() })
+        .eq("id", roundId)
+        .eq("status", "setup_pending")
+      return { error: reason }
     }
-    const innerTicket = ticketJson.Sequence + 1
-    const outerTickets = Array.from({ length: ticketJson.TicketCount - 1 }, (_, index) => innerTicket + 1 + index)
+
+    const createTx = applied.rows.find((tx) => ledgerTransactionType(tx) === "MPTokenIssuanceCreate")
     let issuanceId = stored.reuseIssuanceId ? stored.reuseIssuanceId.toUpperCase() : null
     if (!issuanceId) {
       if (!createTx) return { error: "The MPT create did not validate." }
-      issuanceId = issuanceFromValidated(createTx, party.account)
+      issuanceId = issuanceFromValidated(createTx, account)
       const createJson = createTx.tx_json as { Sequence?: number }
-      if (!issuanceId && typeof createJson.Sequence === "number") issuanceId = mptIssuanceId(createJson.Sequence, party.account)
+      if (!issuanceId && typeof createJson.Sequence === "number") issuanceId = mptIssuanceId(createJson.Sequence, account)
       if (!issuanceId) return { error: "The MPT issuance id was not in the validated create." }
-      if (typeof createJson.Sequence === "number" && createJson.Sequence === innerTicket) {
-        return { error: "The MPT create used the shared inner ticket." }
-      }
     }
+
+    const ticketTx = applied.rows.find((tx) => ledgerTransactionType(tx) === "TicketCreate")
+    const ticketJson = ticketTx?.tx_json as { Sequence?: number; TicketCount?: number } | undefined
+    if (!ticketTx || ticketJson?.TicketCount !== AUCTION_TICKET_COUNT || !Number.isInteger(ticketJson.Sequence)) {
+      if (issuanceId) {
+        await supabase.from("organisation_invoices").update({ mpt_issuance_id: issuanceId }).eq("id", round.invoice_id).is("mpt_issuance_id", null)
+      }
+      await supabase
+        .from("auction_rounds")
+        .update({
+          status: "failed",
+          failure_reason: "This setup has no shared tickets. Request quotes again.",
+          issuance_id: issuanceId,
+          updated_at: stamp(),
+        })
+        .eq("id", roundId)
+        .eq("status", "setup_pending")
+      return { error: "This setup has no shared tickets. Request quotes again." }
+    }
+    const sharedInner = Number(ticketJson.Sequence) + 1
 
     const deadline = new Date(Date.now() + asNumber(round.duration_hours) * 60 * 60 * 1000).toISOString()
     const recorded = await supabase
       .from("auction_rounds")
       .update({
         deadline,
-        shared_inner_ticket: innerTicket,
         issuance_id: issuanceId,
-        seller_account: party.account,
+        seller_account: account,
+        shared_inner_ticket: sharedInner,
         updated_at: stamp(),
       })
       .eq("id", roundId)
@@ -360,22 +436,6 @@ export async function recordSetup(organisationId: string, identityId: string, ro
     if (!recorded.data?.length) return { message: "The auction is open." }
 
     await supabase.from("organisation_invoices").update({ mpt_issuance_id: issuanceId }).eq("id", round.invoice_id).is("mpt_issuance_id", null)
-    const existingTickets = await supabase.from("auction_tickets").select("id").eq("round_id", roundId).limit(1)
-    if (existingTickets.error) return { error: existingTickets.error.message }
-    if (!existingTickets.data?.length) {
-      const tickets = [
-        { seller_account: party.account, ticket_sequence: innerTicket, kind: "inner", round_id: roundId, state: "available" },
-        ...outerTickets.map((sequence) => ({
-          seller_account: party.account,
-          ticket_sequence: sequence,
-          kind: "outer",
-          round_id: roundId,
-          state: "available",
-        })),
-      ]
-      const ticketInsert = await supabase.from("auction_tickets").insert(tickets)
-      if (ticketInsert.error) return { error: ticketInsert.error.message }
-    }
 
     const { eligible, invoice } = await eligibleFor(String(round.invoice_id), organisationId)
     const ignored = await ignoredInvestors(supabase, String(round.invoice_id))
@@ -432,6 +492,32 @@ async function ownedRound(supabase: Service, organisationId: string, roundId: st
   return data
 }
 
+type PreparedBid = {
+  invitationId: string
+  investorId: string
+  signer: string
+  account: string
+  seller: string
+  quote: {
+    apr: number
+    discount: number
+    proceeds: number
+    rlusd: number
+    rlusdCents: number
+    rate: number
+    source: string
+    quotedAt: string
+    days: number
+    currency: string
+    bucketName: string
+  }
+  batch: Row
+  outerTicket: number
+  flags: number
+  txIDs: string[]
+  investorSequence: number
+}
+
 export async function prepareBid(organisationId: string, identityId: string, invitationId: string) {
   try {
     const supabase = createServiceClient()
@@ -448,21 +534,6 @@ export async function prepareBid(organisationId: string, identityId: string, inv
       .maybeSingle()
     if (existingOffer.error) return { error: existingOffer.error.message }
     if (existingOffer.data) return { error: "This bid is already signed." }
-
-    const held = await supabase
-      .from("auction_tickets")
-      .select("id, ticket_sequence, prepared, held_at")
-      .eq("round_id", round.id as string)
-      .eq("kind", "outer")
-      .eq("state", "held")
-    if (held.error) return { error: held.error.message }
-    const mine = (held.data ?? []).find((ticket) => {
-      const prepared = ticket.prepared as { invitationId?: string } | null
-      return prepared?.invitationId === invitationId
-    })
-    if (mine?.prepared) {
-      return { ticketId: mine.id as string, ...(mine.prepared as object) }
-    }
 
     const party = await organisationParty(supabase, organisationId, identityId)
     const bucket = await supabase.from("organisation_buckets").select("apr, name").eq("id", invitation.bucket_id).maybeSingle()
@@ -485,71 +556,63 @@ export async function prepareBid(organisationId: string, identityId: string, inv
       currency,
     })
     const quotedAt = stamp()
-
-    let ticketId = mine?.id as string | undefined
-    let ticketSequence = mine ? asNumber(mine.ticket_sequence) : 0
-    if (!ticketId) {
-      const hold = await supabase.rpc("hold_outer_auction_ticket", { p_round_id: round.id })
-      if (hold.error) return { error: hold.error.message }
-      ticketId = String(hold.data)
-      const ticket = await supabase.from("auction_tickets").select("ticket_sequence").eq("id", ticketId).maybeSingle()
-      if (ticket.error) return { error: ticket.error.message }
-      ticketSequence = asNumber(ticket.data?.ticket_sequence)
-    }
+    const issuanceId = String(round.issuance_id ?? "")
+    if (!/^[0-9A-Fa-f]{48}$/.test(issuanceId)) return { error: "This auction has no invoice token." }
+    const sharedInner = asNumber(round.shared_inner_ticket)
+    if (!Number.isInteger(sharedInner) || sharedInner <= 0) return { error: "This auction has no shared ticket." }
+    const tickets = ticketsFromInner(sharedInner)
 
     const built = await withClient(async (client) => {
       const sellerAccount = String(round.seller_account)
-      const seller = await readAccount(client, sellerAccount, "seller")
-      const investor = await readAccount(client, party.account, "investor")
+      const [investor, sellerAccountState] = await Promise.all([
+        readAccount(client, party.account, "investor"),
+        readAccount(client, sellerAccount, "seller"),
+      ])
       if (investor.rlusdCents < quote.rlusdCents) throw new AuctionFailure("The wallet does not have enough RLUSD for this bid.")
-      const issuanceId = String(round.issuance_id)
       const authorized = await holderHasMpt(client, party.account, issuanceId)
       const unit = await openLedgerFee(client)
       const ledger = await validatedLedger(client)
-      const deadlineLedger = ledgerForDeadline(ledger, Date.now(), new Date(String(round.deadline)).getTime())
-      const authorize = authorized
-        ? null
-        : buildHolderAuthorize({
-            investor: party.account,
-            signer: party.wallet,
-            issuanceId,
-            sequence: investor.sequence,
-            fee: feeFor(unit),
-            lastLedger: ledger + 20,
-          })
-      const investorSequence = investor.sequence + (authorize ? 1 : 0)
-      const sellerPreauth = seller.depositAuth && !seller.preauthorized.has(party.account)
+      const deadline = new Date(String(round.deadline)).getTime()
+      const sellerPreauth = sellerAccountState.depositAuth && !sellerAccountState.preauthorized.has(party.account)
       const investorPreauth = investor.depositAuth && !investor.preauthorized.has(sellerAccount)
-      const rawCount = 3 + (sellerPreauth ? 1 : 0) + (investorPreauth ? 1 : 0)
-      const bid = buildBidBatch({
+      const authorize = !authorized
+      const rawCount = 2 + (sellerPreauth ? 1 : 0) + (investorPreauth ? 1 : 0) + (authorize ? 1 : 0)
+      const batch = buildTransferBatch({
         seller: sellerAccount,
         investor: party.account,
         issuanceId,
         rlusd: quote.rlusd,
-        outerTicket: ticketSequence,
-        innerTicket: asNumber(round.shared_inner_ticket),
-        sellerSequence: seller.sequence,
-        investorSequence,
+        outerTicket: tickets.outerTicket,
+        innerTicket: tickets.innerTicket,
+        preauthTicket: tickets.preauthTicket,
+        sellerSequence: sellerAccountState.sequence,
+        investorSequence: investor.sequence,
         sellerPreauth,
         investorPreauth,
-        lastLedger: deadlineLedger,
+        authorize,
+        lastLedger: ledgerForDeadline(ledger, Date.now(), deadline),
         fee: batchFee(unit, rawCount),
       })
       const reserve = await reserves(client)
-      if (!reserveCovers(investor.balanceDrops, investor.ownerCount, authorize ? 2 : 1, reserve.base, reserve.increment, 0)) {
+      const extra = (investorPreauth ? 1 : 0) + (authorize ? 1 : 0) + 1
+      if (!reserveCovers(investor.balanceDrops, investor.ownerCount, extra, reserve.base, reserve.increment, 0)) {
         throw new AuctionFailure("The investor multisig does not have the XRP reserve for this bid.")
       }
-      return { authorize, bid, deadlineLedger }
+      return batch
     })
 
-    const prepared = {
+    const prepared: PreparedBid = {
       invitationId,
       investorId: organisationId,
       signer: party.wallet,
       account: party.account,
+      seller: String(round.seller_account),
       quote: {
-        ...quote,
         apr: asNumber(bucket.data?.apr),
+        discount: quote.discount,
+        proceeds: quote.proceeds,
+        rlusd: quote.rlusd,
+        rlusdCents: quote.rlusdCents,
         rate,
         source: currency.trim().toUpperCase() === "BRL" ? FX_SOURCE : "par",
         quotedAt,
@@ -557,22 +620,28 @@ export async function prepareBid(organisationId: string, identityId: string, inv
         currency,
         bucketName: String(bucket.data?.name ?? "Bucket"),
       },
-      batch: built.bid.tx,
-      txIDs: built.bid.txIDs,
-      flags: Number(built.bid.tx.Flags),
-      outerSequence: ticketSequence,
-      investorSequence: built.bid.investorSequence,
-      authorize: built.authorize,
-      lastLedger: built.deadlineLedger,
+      batch: built.tx,
+      outerTicket: tickets.outerTicket,
+      flags: Number(built.tx.Flags),
+      txIDs: built.txIDs,
+      investorSequence: built.investorSequence,
     }
     const saved = await supabase
-      .from("auction_tickets")
-      .update({ prepared, held_at: stamp() })
-      .eq("id", ticketId)
-      .eq("state", "held")
+      .from("auction_invitations")
+      .update({ prepared, updated_at: stamp() })
+      .eq("id", invitationId)
+      .eq("investor_organisation_id", organisationId)
       .select("id")
     if (saved.error) return { error: saved.error.message }
-    return { ticketId, ...prepared }
+    return {
+      invitationId,
+      batch: prepared.batch,
+      quote: prepared.quote,
+      account: prepared.account,
+      network: process.env.XRPL_NETWORK === "testnet" || process.env.XRPL_NETWORK === "devnet"
+        ? process.env.XRPL_NETWORK
+        : "mainnet",
+    }
   } catch (error) {
     return { error: fail(error, "The bid could not be prepared.") }
   }
@@ -598,82 +667,34 @@ export async function releaseBid(organisationId: string, ticketId: string) {
 export async function storeSignedBid(
   organisationId: string,
   identityId: string,
-  ticketId: string,
-  bidPayload: WalletSignPayload,
-  authorizePayload: WalletSignPayload | null,
+  invitationId: string,
+  bidPayload: WalletSignPayload | null,
 ) {
   try {
     const supabase = createServiceClient()
     const party = await organisationParty(supabase, organisationId, identityId)
-    const ticket = await supabase.from("auction_tickets").select("*").eq("id", ticketId).maybeSingle()
-    if (ticket.error) return { error: ticket.error.message }
-    const prepared = ticket.data?.prepared as {
-      invitationId: string
-      investorId: string
-      signer: string
-      account: string
-      quote: {
-        apr: number
-        discount: number
-        proceeds: number
-        rlusd: number
-        rate: number
-        source: string
-        quotedAt: string
-        days: number
-        currency: string
-      }
-      batch: Row
-      txIDs: string[]
-      flags: number
-      outerSequence: number
-      investorSequence: number
-      authorize: Row | null
-      lastLedger: number
-    } | null
-    if (!ticket.data || ticket.data.state !== "held" || !prepared || prepared.investorId !== organisationId) {
+    const invitation = await investorInvitation(supabase, organisationId, invitationId)
+    const prepared = invitation.prepared as PreparedBid | null
+    if (!prepared || prepared.investorId !== organisationId || prepared.account !== party.account) {
       return { error: "Prepare the bid again." }
     }
+    if (!bidPayload) return { error: "Sign the bid." }
     const authorization = verifyBatchAuthorization(bidPayload, {
-      outerAccount: String(await roundAccount(supabase, String(ticket.data.round_id))),
-      outerSequence: prepared.outerSequence,
+      outerAccount: prepared.seller,
+      outerSequence: prepared.outerTicket,
       flags: prepared.flags,
       txIDs: prepared.txIDs,
       batchAccount: prepared.account,
       signer: party.wallet,
     })
-    if (prepared.authorize) {
-      if (!authorizePayload) return { error: "Sign the MPT authorization before the bid." }
-      const verified = verifyWalletSignature(authorizePayload, {
-        account: prepared.account,
-        signer: party.wallet,
-        unsigned: prepared.authorize,
-        lastLedger: Number(prepared.authorize.LastLedgerSequence),
-      })
-      const blob =
-        typeof authorizePayload.tx_blob === "string" && authorizePayload.tx_blob
-          ? authorizePayload.tx_blob
-          : encode(verified.transaction as never)
-      const submitted = await withClient(async (client) => {
-        const result = await submitIdentical(client, blob)
-        if (result.kind === "failed") throw new AuctionFailure(result.reason)
-        if (result.kind === "unknown") return null
-        return (await waitForValidation(client, result.hash)) ?? null
-      })
-      if (!submitted || transactionResult(submitted) !== "tesSUCCESS") {
-        return { message: "The MPT authorization is waiting for a ledger.", pending: true }
-      }
-    }
-
-    const hash = payloadHash(prepared.batch)
     const inserted = await supabase
       .from("invoice_offers")
       .insert({
-        round_id: ticket.data.round_id,
-        invitation_id: prepared.invitationId,
-        invoice_id: (await invitationInvoice(supabase, prepared.invitationId)),
+        round_id: invitation.round_id,
+        invitation_id: invitationId,
+        invoice_id: invitation.invoice_id,
         investor_organisation_id: organisationId,
-        bucket_id: (await invitationBucket(supabase, prepared.invitationId)),
+        bucket_id: invitation.bucket_id,
         apr: prepared.quote.apr,
         brl_discount: prepared.quote.discount,
         brl_proceeds: prepared.quote.proceeds,
@@ -681,8 +702,7 @@ export async function storeSignedBid(
         fx_rate: prepared.quote.rate,
         fx_source: prepared.quote.source,
         fx_quoted_at: prepared.quote.quotedAt,
-        outer_ticket_id: ticketId,
-        payload_hash: hash,
+        payload_hash: payloadHash(prepared.batch),
         signed_authorization: authorization,
         unsigned_tx: prepared.batch,
         investor_sequence: prepared.investorSequence,
@@ -693,32 +713,16 @@ export async function storeSignedBid(
       .single()
     if (inserted.error) return { error: inserted.error.message }
     await supabase
-      .from("auction_tickets")
-      .update({ state: "attached", offer_id: inserted.data.id, prepared: null })
-      .eq("id", ticketId)
-      .eq("state", "held")
-    return { message: "Bid signed.", offerId: inserted.data.id as string }
+      .from("auction_invitations")
+      .update({ prepared: null, updated_at: stamp() })
+      .eq("id", invitationId)
+    return {
+      message: "Bid signed. The RLUSD stays in your wallet until the seller accepts.",
+      offerId: inserted.data.id as string,
+    }
   } catch (error) {
     return { error: fail(error, "The bid could not be stored.") }
   }
-}
-
-async function roundAccount(supabase: Service, roundId: string) {
-  const { data, error } = await supabase.from("auction_rounds").select("seller_account").eq("id", roundId).maybeSingle()
-  if (error) throw new Error(error.message)
-  return data?.seller_account
-}
-
-async function invitationInvoice(supabase: Service, invitationId: string) {
-  const { data, error } = await supabase.from("auction_invitations").select("invoice_id").eq("id", invitationId).maybeSingle()
-  if (error) throw new Error(error.message)
-  return data?.invoice_id
-}
-
-async function invitationBucket(supabase: Service, invitationId: string) {
-  const { data, error } = await supabase.from("auction_invitations").select("bucket_id").eq("id", invitationId).maybeSingle()
-  if (error) throw new Error(error.message)
-  return data?.bucket_id
 }
 
 async function investorInvitation(supabase: Service, organisationId: string, invitationId: string) {
@@ -780,21 +784,21 @@ export async function preparePull(organisationId: string, identityId: string, of
   try {
     const supabase = createServiceClient()
     const offer = await ownedOffer(supabase, organisationId, offerId)
-    if (offer.status !== "signed") return { error: "This bid cannot be cancelled." }
+    if (offer.status !== "signed" && offer.status !== "failed") return { error: "This bid cannot be cancelled." }
     const round = await supabase.from("auction_rounds").select("status, deadline").eq("id", offer.round_id).maybeSingle()
     if (round.error) return { error: round.error.message }
     if (round.data?.status !== "open") return { error: "The seller has already accepted a bid." }
     if (new Date(String(round.data.deadline)).getTime() <= Date.now()) return { error: "This auction has ended." }
+    if (offer.investor_sequence == null) return { error: "This bid has no payment sequence." }
     const party = await organisationParty(supabase, organisationId, identityId)
     const cancel = await withClient(async (client) => {
       const unit = await openLedgerFee(client)
       const ledger = await validatedLedger(client)
       return buildSequenceCancel({
         account: party.account,
-        signer: party.wallet,
         sequence: asNumber(offer.investor_sequence),
         fee: feeFor(unit),
-        lastLedger: ledger + 20,
+        lastLedger: ledger + SUBMISSION_MARGIN_LEDGERS,
       })
     })
     return { offerId, transaction: cancel }
@@ -807,13 +811,13 @@ export async function storePull(organisationId: string, identityId: string, offe
   try {
     const supabase = createServiceClient()
     const offer = await ownedOffer(supabase, organisationId, offerId)
-    if (offer.status !== "signed") return { error: "This bid cannot be cancelled." }
+    if (offer.status !== "signed" && offer.status !== "failed") return { error: "This bid cannot be cancelled." }
     const party = await organisationParty(supabase, organisationId, identityId)
     const signed = payload.tx_json && typeof payload.tx_json === "object" ? payload.tx_json : null
     const transaction = (signed ?? (payload.tx_blob ? (decode(payload.tx_blob) as Row) : null)) as Row | null
-    if (!transaction || transaction.TransactionType !== "AccountSet") return { error: "Sign a cancellation of the bid sequence." }
+    if (!transaction || transaction.TransactionType !== "AccountSet") return { error: "Sign the cancellation of this bid." }
     if (Number(transaction.Sequence) !== asNumber(offer.investor_sequence)) {
-      return { error: "The cancellation does not use the bid sequence." }
+      return { error: "The cancellation does not use this bid's sequence." }
     }
     if (transaction.Account !== party.account) return { error: "The cancellation is for a different account." }
     const verified = verifyWalletSignature(payload, {
@@ -823,22 +827,34 @@ export async function storePull(organisationId: string, identityId: string, offe
       lastLedger: Number(transaction.LastLedgerSequence),
     })
     const blob = typeof payload.tx_blob === "string" && payload.tx_blob ? payload.tx_blob : encode(verified.transaction as never)
-    await supabase.from("invoice_offers").update({ cancel_blob: blob }).eq("id", offerId).eq("status", "signed")
+    await supabase.from("invoice_offers").update({ cancel_blob: blob }).eq("id", offerId).in("status", ["signed", "failed"])
+    return finishPull(organisationId, offerId)
+  } catch (error) {
+    return { error: fail(error, "The bid could not be cancelled.") }
+  }
+}
+
+export async function finishPull(organisationId: string, offerId: string) {
+  try {
+    const supabase = createServiceClient()
+    const offer = await ownedOffer(supabase, organisationId, offerId)
+    if (offer.status === "pulled") {
+      return { message: "Bid cancelled. The signed payment can no longer be included." }
+    }
+    if (offer.status !== "signed" && offer.status !== "failed") return { error: "This bid cannot be cancelled." }
+    const blob = typeof offer.cancel_blob === "string" ? offer.cancel_blob : ""
+    if (!blob) return { error: "Sign the cancellation of this bid." }
+    const watch = watchFromBlobs([blob])
     const submitted = await withClient((client) => submitIdentical(client, blob))
     if (submitted.kind === "failed") return { error: submitted.reason }
     if (submitted.kind === "unknown" || submitted.kind === "pending") {
       const validated = submitted.kind === "pending" ? await withClient((client) => waitForValidation(client, submitted.hash)) : null
       if (!validated || transactionResult(validated) !== "tesSUCCESS") {
-        return { message: "The cancellation is waiting for a ledger.", pending: true }
+        return { message: "The cancellation is waiting for a ledger.", pending: true, ...watch }
       }
     }
-    await supabase.from("invoice_offers").update({ status: "pulled" }).eq("id", offerId).eq("status", "signed")
-    await supabase
-      .from("auction_tickets")
-      .update({ state: "released", offer_id: offerId })
-      .eq("id", offer.outer_ticket_id)
-      .eq("state", "attached")
-    return { message: "Bid cancelled. The shared ticket was not spent." }
+    await supabase.from("invoice_offers").update({ status: "pulled" }).eq("id", offerId).in("status", ["signed", "failed"])
+    return { message: "Bid cancelled. The signed payment can no longer be included.", ...watch }
   } catch (error) {
     return { error: fail(error, "The bid could not be cancelled.") }
   }
@@ -851,97 +867,90 @@ async function ownedOffer(supabase: Service, organisationId: string, offerId: st
   return data
 }
 
-async function otherCommittedCents(supabase: Service, investorId: string, offerId: string) {
-  const [offers, orders] = await Promise.all([
-    supabase.from("invoice_offers").select("id, rlusd_amount").eq("investor_organisation_id", investorId).eq("status", "signed"),
-    supabase.from("sale_orders").select("offer_id, offer_rlusd").eq("buyer_organisation_id", investorId).in("status", OPEN_ORDER),
-  ])
-  if (offers.error) throw new Error(offers.error.message)
-  if (orders.error) throw new Error(orders.error.message)
-  const counted = new Set<string>([offerId])
-  let total = 0
-  for (const offer of offers.data ?? []) {
-    if (offer.id === offerId) continue
-    counted.add(offer.id as string)
-    total += Math.round(asNumber(offer.rlusd_amount) * 100)
-  }
-  for (const order of orders.data ?? []) {
-    const id = typeof order.offer_id === "string" ? order.offer_id : ""
-    if (id && counted.has(id)) continue
-    total += Math.round(asNumber(order.offer_rlusd) * 100)
-  }
-  return total
-}
-
 export async function prepareAccept(organisationId: string, identityId: string, roundId: string) {
   try {
     const supabase = createServiceClient()
     const round = await ownedRound(supabase, organisationId, roundId)
     if (round.status !== "open") return { error: "This auction is not open for acceptance." }
     if (new Date(String(round.deadline)).getTime() <= Date.now()) return { error: "This auction has ended." }
+    const issuanceId = String(round.issuance_id ?? "")
+    if (!/^[0-9A-Fa-f]{48}$/.test(issuanceId)) return { error: "This auction has no invoice token." }
     const offers = await supabase
       .from("invoice_offers")
-      .select("id, investor_organisation_id, rlusd_amount, signed_at, unsigned_tx, signed_authorization, payload_hash")
+      .select("id, investor_organisation_id, rlusd_amount, signed_at, unsigned_tx, signed_authorization")
       .eq("round_id", roundId)
       .eq("status", "signed")
     if (offers.error) return { error: offers.error.message }
     const ranked = rankBids(
-      (offers.data ?? []).map((offer) => ({
-        ...offer,
-        id: offer.id as string,
-        investorId: offer.investor_organisation_id as string,
-        rlusdCents: Math.round(asNumber(offer.rlusd_amount) * 100),
-        signedAt: String(offer.signed_at),
-      })),
+      (offers.data ?? []).flatMap((offer) => {
+        const authorization = batchAuthorization(offer.signed_authorization)
+        const unsigned = offer.unsigned_tx as Row | null
+        if (!authorization || !unsigned || unsigned.TransactionType !== "Batch") return []
+        const payments = innerPaymentKinds(unsigned)
+        if (!payments.mpt || !payments.rlusd) return []
+        return [
+          {
+            ...offer,
+            id: offer.id as string,
+            investorId: offer.investor_organisation_id as string,
+            rlusdCents: Math.round(asNumber(offer.rlusd_amount) * 100),
+            signedAt: String(offer.signed_at),
+            authorization,
+            unsigned,
+          },
+        ]
+      }),
     )
-    const party = await organisationParty(supabase, organisationId, identityId)
+    const seller = await organisationParty(supabase, organisationId, identityId)
     const chosen = await withClient(async (client) => {
-      const balances = new Map<string, number>()
       for (const offer of ranked) {
-        if (!balances.has(offer.investorId)) {
-          const investor = await investorAccount(supabase, offer.investorId)
-          const facts = await readAccount(client, investor, "investor")
-          balances.set(offer.investorId, facts.rlusdCents)
-        }
-        const committed = await otherCommittedCents(supabase, offer.investorId, offer.id)
-        if (
-          bidIsFunded({
-            bidCents: offer.rlusdCents,
-            balanceCents: balances.get(offer.investorId) ?? 0,
-            otherSignedCents: committed,
-          })
-        ) {
-          return offer
-        }
+        const investor = await investorAccount(supabase, offer.investorId)
+        const account = await readAccount(client, investor, "investor")
+        const others = await supabase
+          .from("invoice_offers")
+          .select("rlusd_amount")
+          .eq("investor_organisation_id", offer.investorId)
+          .eq("status", "signed")
+          .neq("id", offer.id)
+        if (others.error) throw new Error(others.error.message)
+        const otherSignedCents = (others.data ?? []).reduce((sum, row) => sum + Math.round(asNumber(row.rlusd_amount) * 100), 0)
+        if (!bidIsFunded({ bidCents: offer.rlusdCents, balanceCents: account.rlusdCents, otherSignedCents })) continue
+        return { ...offer, investor }
       }
       return null
     })
-    if (!chosen) return { error: "No signed bid has enough RLUSD." }
-    const authorization = chosen.signed_authorization as BatchAuthorization
-    const batch = attachBatchSigner(chosen.unsigned_tx as Row, authorization)
-    const transaction = forSellerSignature(batch, party.wallet)
-    if (!innerPaymentKinds(transaction).mpt || !innerPaymentKinds(transaction).rlusd) {
-      return { error: "The bid is missing one of the two payments." }
-    }
-    return { offerId: chosen.id, transaction, payloadHash: chosen.payload_hash as string }
+    if (!chosen) return { error: "No signed bid still has enough RLUSD." }
+    const transaction = await withClient(async (client) => {
+      const account = await readAccount(client, seller.account, "seller")
+      const unit = await openLedgerFee(client)
+      const ledger = await validatedLedger(client)
+      const rawTxs = Array.isArray(chosen.unsigned.RawTransactions) ? chosen.unsigned.RawTransactions : []
+      const sellerPreauth = rawTxs.some((item) => {
+        const innerTx = (item as { RawTransaction?: Row } | null)?.RawTransaction
+        return innerTx?.TransactionType === "DepositPreauth" && innerTx.Account === seller.account
+      })
+      const fee = batchFee(unit, rawTxs.length)
+      const reserve = await reserves(client)
+      if (!reserveCovers(account.balanceDrops, account.ownerCount, sellerPreauth ? 1 : 0, reserve.base, reserve.increment, Number(fee))) {
+        throw new AuctionFailure("The seller multisig does not have the XRP reserve for this acceptance.")
+      }
+      const refreshed = {
+        ...chosen.unsigned,
+        Fee: fee,
+        LastLedgerSequence: ledgerForDeadline(ledger, Date.now(), new Date(String(round.deadline)).getTime()),
+      }
+      return forSellerSignature(attachBatchSigner(refreshed, chosen.authorization))
+    })
+    const payments = innerPaymentKinds(transaction)
+    if (!payments.mpt || !payments.rlusd) return { error: "The acceptance is missing a payment." }
+    return { offerId: chosen.id, transaction, payloadHash: payloadHash(transaction) }
   } catch (error) {
     return { error: fail(error, "The winning bid could not be prepared.") }
   }
 }
 
 async function investorAccount(supabase: Service, organisationId: string) {
-  const { data, error } = await supabase
-    .from("multisigs")
-    .select("address, status")
-    .eq("organisation_id", organisationId)
-    .eq("type", "org")
-    .maybeSingle()
-  if (error) throw new Error(error.message)
-  const address = typeof data?.address === "string" ? data.address : ""
-  if (!isValidClassicAddress(address) || (data?.status !== "live" && data?.status !== "paused")) {
-    throw new AuctionFailure("The investor multisig is not live.")
-  }
-  return address
+  return organisationWallet(supabase, organisationId)
 }
 
 export async function storeAcceptance(organisationId: string, identityId: string, roundId: string, offerId: string, payload: WalletSignPayload) {
@@ -988,15 +997,292 @@ export async function storeAcceptance(organisationId: string, identityId: string
     if (inserted.error) return { error: inserted.error.message }
     await supabase.from("auction_rounds").update({ status: "accepting", updated_at: stamp() }).eq("id", roundId).eq("status", "open")
     await reconcileAuctions()
-    return { message: "The signed bid was submitted. The invoice stays unsold until both payments validate." }
+    const watch = watchFromBlobs([blob])
+    return {
+      message: "The acceptance was submitted. The invoice stays unsold until both payments validate.",
+      pending: true,
+      ...watch,
+    }
   } catch (error) {
     return { error: fail(error, "The acceptance could not be stored.") }
   }
 }
 
+export async function settleAcceptance(organisationId: string, roundId: string) {
+  try {
+    const supabase = createServiceClient()
+    const round = await ownedRound(supabase, organisationId, roundId)
+    const before = acceptanceSettleResult(round)
+    if (!("pending" in before)) return before
+
+    await reconcileAuctions()
+    const updated = await ownedRound(supabase, organisationId, roundId)
+    const after = acceptanceSettleResult(updated)
+    if (!("pending" in after)) return after
+
+    const invoice = await supabase
+      .from("organisation_invoices")
+      .select("buyer_organisation_id")
+      .eq("id", updated.invoice_id)
+      .maybeSingle()
+    if (invoice.error) return { error: invoice.error.message }
+    if (invoice.data?.buyer_organisation_id) return { message: "The invoice is sold." }
+
+    const order = await supabase
+      .from("sale_orders")
+      .select("signed_blob")
+      .eq("invoice_id", updated.invoice_id)
+      .in("status", ["accepting", "submitted", "unknown"])
+      .not("signed_blob", "is", null)
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle()
+    if (order.error) return { error: order.error.message }
+    const blob = typeof order.data?.signed_blob === "string" ? order.data.signed_blob : ""
+    const watch = blob ? watchFromBlobs([blob]) : { hashes: [] as string[], lastLedger: null }
+    return {
+      message: "Waiting for both payments to validate.",
+      pending: true,
+      ...watch,
+    }
+  } catch (error) {
+    return { error: fail(error, "The acceptance could not be settled.") }
+  }
+}
+
+function acceptanceSettleResult(round: Row): { message: string } | { error: string } | { pending: true } {
+  if (round.status === "settled") return { message: "The invoice is sold." }
+  if (round.status === "failed" || round.status === "expired") {
+    const reason = typeof round.failure_reason === "string" ? round.failure_reason.trim() : ""
+    return { error: reason || "The acceptance failed." }
+  }
+  if (round.status === "accepting" || round.status === "submitted") return { pending: true }
+  return { error: "This auction is not waiting for acceptance settlement." }
+}
+
+function closeReady(round: Row): { error: string } | { ok: true } {
+  if (round.status !== "open") return { error: "This auction is not open." }
+  if (!round.deadline || new Date(String(round.deadline)).getTime() > Date.now()) return { error: "This auction is still open." }
+  return { ok: true }
+}
+
+function ledgerTransactionType(tx: { tx_json?: unknown }) {
+  if (!tx.tx_json || typeof tx.tx_json !== "object") return ""
+  const type = (tx.tx_json as { TransactionType?: unknown }).TransactionType
+  return typeof type === "string" ? type : ""
+}
+
+function storedTransactions(value: unknown): Row[] {
+  if (!value || typeof value !== "object") return []
+  const transactions = (value as { transactions?: unknown }).transactions
+  if (!Array.isArray(transactions)) return []
+  return transactions.filter((item): item is Row => Boolean(item) && typeof item === "object")
+}
+
+function closeLastLedger(transactions: Row[]) {
+  let last: number | null = null
+  for (const tx of transactions) {
+    if (typeof tx.LastLedgerSequence !== "number") return null
+    last = last === null ? tx.LastLedgerSequence : Math.min(last, tx.LastLedgerSequence)
+  }
+  return last
+}
+
+function issuanceToClose(round: Row) {
+  const id = typeof round.issuance_id === "string" ? round.issuance_id.trim() : ""
+  return /^[0-9A-Fa-f]{48}$/.test(id) ? id.toUpperCase() : null
+}
+
+function roundTicketSequences(round: Row) {
+  const inner = asNumber(round.shared_inner_ticket)
+  if (!Number.isInteger(inner) || inner <= 0) return []
+  const tickets = ticketsFromInner(inner)
+  return [tickets.innerTicket, tickets.preauthTicket, tickets.outerTicket]
+}
+
+async function closePlan(account: string, round: Row) {
+  return withClient(async (client) => {
+    const facts = await readAccount(client, account, "seller")
+    const unit = await openLedgerFee(client)
+    const ledger = await validatedLedger(client)
+    const present = await accountTicketSequences(client, account)
+    const ticketSequences = roundTicketSequences(round).filter((sequence) => present.has(sequence))
+    const issuanceId = issuanceToClose(round)
+    let destroyId: string | null = null
+    if (issuanceId) {
+      const outstanding = await issuanceOutstandingIfPresent(client, issuanceId)
+      if (outstanding !== null && outstanding > 0) throw new AuctionFailure("The invoice token is still outstanding.")
+      if (outstanding === 0) destroyId = issuanceId
+    }
+    return buildCloseTransactions({
+      account,
+      sequence: facts.sequence,
+      unit,
+      lastLedger: ledger + SUBMISSION_MARGIN_LEDGERS,
+      ticketSequences,
+      issuanceId: destroyId,
+    })
+  })
+}
+
+async function finishClose(supabase: Service, round: Row) {
+  const roundId = round.id as string
+  const offers = await supabase.from("invoice_offers").update({ status: "expired" }).eq("round_id", roundId).eq("status", "signed")
+  if (offers.error) return { error: offers.error.message }
+  const tickets = await supabase
+    .from("auction_tickets")
+    .update({ state: "released" })
+    .eq("round_id", roundId)
+    .in("state", ["available", "held"])
+  if (tickets.error) return { error: tickets.error.message }
+  const issuanceId = issuanceToClose(round)
+  if (issuanceId) {
+    const invoice = await supabase.from("organisation_invoices").select("mpt_issuance_id").eq("id", round.invoice_id).maybeSingle()
+    if (invoice.error) return { error: invoice.error.message }
+    const current = typeof invoice.data?.mpt_issuance_id === "string" ? invoice.data.mpt_issuance_id : ""
+    if (current.toUpperCase() === issuanceId) {
+      const cleared = await supabase
+        .from("organisation_invoices")
+        .update({ mpt_issuance_id: null })
+        .eq("id", round.invoice_id)
+        .eq("mpt_issuance_id", current)
+      if (cleared.error) return { error: cleared.error.message }
+    }
+  }
+  const updated = await supabase
+    .from("auction_rounds")
+    .update({
+      status: "expired",
+      failure_reason: "The seller closed the expired auction.",
+      updated_at: stamp(),
+    })
+    .eq("id", roundId)
+    .eq("status", "open")
+    .select("id")
+  if (updated.error) return { error: updated.error.message }
+  if (!updated.data?.length) return { error: "This auction is not waiting to be closed." }
+  return { message: "The auction is closed." }
+}
+
+async function clearCloseSignatures(supabase: Service, roundId: string) {
+  await supabase
+    .from("auction_rounds")
+    .update({ close_signed: null, close_unsigned: null, updated_at: stamp() })
+    .eq("id", roundId)
+    .eq("status", "open")
+}
+
+export async function prepareClose(organisationId: string, identityId: string, roundId: string) {
+  try {
+    const supabase = createServiceClient()
+    const round = await ownedRound(supabase, organisationId, roundId)
+    const ready = closeReady(round)
+    if ("error" in ready) return ready
+    if (round.close_signed != null) return recordClose(organisationId, identityId, roundId, [])
+
+    const stored = storedTransactions(round.close_unsigned)
+    if (stored.length > 0) {
+      const current = await withClient((client) => validatedLedger(client))
+      const last = closeLastLedger(stored)
+      if (last !== null && last > current) {
+        return { roundId, transactions: stored, message: "Sign to close the auction." }
+      }
+    }
+
+    const party = await organisationParty(supabase, organisationId, identityId)
+    const transactions = await closePlan(party.account, round)
+    if (transactions.length === 0) return finishClose(supabase, round)
+    const saved = await supabase
+      .from("auction_rounds")
+      .update({ close_unsigned: { transactions }, close_signed: null, updated_at: stamp() })
+      .eq("id", roundId)
+      .eq("status", "open")
+      .is("close_signed", null)
+      .select("id")
+    if (saved.error) return { error: saved.error.message }
+    if (!saved.data?.length) return recordClose(organisationId, identityId, roundId, [])
+    return { roundId, transactions, message: "Sign to close the auction." }
+  } catch (error) {
+    return { error: fail(error, "The auction could not be closed.") }
+  }
+}
+
+export async function recordClose(
+  organisationId: string,
+  identityId: string | null,
+  roundId: string,
+  payloads: WalletSignPayload[],
+) {
+  try {
+    const supabase = createServiceClient()
+    const round = await ownedRound(supabase, organisationId, roundId)
+    const ready = closeReady(round)
+    if ("error" in ready) return ready
+
+    let blobs = Array.isArray(round.close_signed) ? (round.close_signed as string[]) : []
+    if (round.close_signed == null) {
+      const unsigned = storedTransactions(round.close_unsigned)
+      if (unsigned.length === 0) return finishClose(supabase, round)
+      if (!identityId) return { error: "Sign to close the auction." }
+      if (payloads.length !== unsigned.length) return { error: "Sign every close transaction." }
+      const party = await organisationParty(supabase, organisationId, identityId)
+      blobs = payloads.map((payload, index) => {
+        const expected = unsigned[index]
+        const verified = verifyWalletSignature(payload, {
+          account: party.account,
+          signer: party.wallet,
+          unsigned: expected,
+          lastLedger: Number(expected.LastLedgerSequence),
+        })
+        return typeof payload.tx_blob === "string" && payload.tx_blob ? payload.tx_blob : encode(verified.transaction as never)
+      })
+      const saved = await supabase
+        .from("auction_rounds")
+        .update({ close_signed: blobs, updated_at: stamp() })
+        .eq("id", roundId)
+        .eq("status", "open")
+        .is("close_signed", null)
+        .select("id")
+      if (saved.error) return { error: saved.error.message }
+      if (!saved.data?.length) return recordClose(organisationId, identityId, roundId, [])
+    }
+
+    if (blobs.length === 0) return finishClose(supabase, round)
+    const results = await withClient(async (client) => {
+      const submitted = []
+      for (const blob of blobs) submitted.push(await submitIdentical(client, blob))
+      return submitted
+    })
+    const watch = watchFromBlobs(blobs)
+    if (results.some((result) => result.kind === "unknown" || result.kind === "pending")) {
+      return { message: "The close is signed. Waiting for the ledger.", pending: true, roundId, ...watch }
+    }
+    const failed = results.find((result) => result.kind === "failed")
+    if (failed && failed.kind === "failed") {
+      await clearCloseSignatures(supabase, roundId)
+      return { error: failed.reason }
+    }
+    const validatedResults = results.flatMap((result) => (result.kind === "validated" ? [result] : []))
+    if (validatedResults.length !== results.length) {
+      return { message: "The close is signed. Waiting for the ledger.", pending: true, roundId, ...watch }
+    }
+    const validated = await withClient(async (client) => {
+      for (const result of validatedResults) {
+        const waited = result.tx ?? (await waitForValidation(client, result.hash))
+        if (!waited || transactionResult(waited) !== "tesSUCCESS") return false
+      }
+      return true
+    })
+    if (!validated) return { message: "The close is signed. Waiting for the ledger.", pending: true, roundId, ...watch }
+    return finishClose(supabase, round)
+  } catch (error) {
+    return { error: fail(error, "The auction could not be closed.") }
+  }
+}
+
 export async function reconcileAuctions() {
   const supabase = createServiceClient()
-  await expireRounds(supabase)
+  await reconcilePendingSetups(supabase)
   const { data, error } = await supabase
     .from("sale_orders")
     .select("id, invoice_id, offer_id, buyer_organisation_id, buyer_bucket_id, offer_rlusd, face_rlusd, sold_price, status, signed_blob, tx_hash, last_ledger_sequence, mpt_issuance_id")
@@ -1009,25 +1295,21 @@ export async function reconcileAuctions() {
   }
 }
 
-async function expireRounds(supabase: Service) {
+async function reconcilePendingSetups(supabase: Service) {
   const { data, error } = await supabase
     .from("auction_rounds")
-    .select("id, deadline, status")
-    .eq("status", "open")
-    .lte("deadline", stamp())
+    .select("id, seller_organisation_id")
+    .eq("status", "setup_pending")
+    .not("setup_signed", "is", null)
   if (error) throw new Error(error.message)
   for (const round of data ?? []) {
-    await supabase.from("invoice_offers").update({ status: "expired" }).eq("round_id", round.id).eq("status", "signed")
-    await supabase
-      .from("auction_tickets")
-      .update({ state: "released" })
-      .eq("round_id", round.id)
-      .in("state", ["available", "held"])
-    await supabase
-      .from("auction_rounds")
-      .update({ status: "expired", failure_reason: "The auction deadline passed.", updated_at: stamp() })
-      .eq("id", round.id)
-      .eq("status", "open")
+    const organisationId = round.seller_organisation_id as string
+    const roundId = round.id as string
+    try {
+      await recordSetup(organisationId, null, roundId, [])
+    } catch (cause) {
+      console.error("Setup reconcile failed.", roundId, cause instanceof Error ? cause.message : cause)
+    }
   }
 }
 
@@ -1059,11 +1341,24 @@ async function reconcileOrder(supabase: Service, order: Row) {
   await settleValidated(supabase, order, blob)
 }
 
-async function paymentsValidated(blob: string) {
+function batchAuthorization(value: unknown) {
+  if (!value || typeof value !== "object") return null
+  const row = value as Row
+  const batchAccount = typeof row.batchAccount === "string" ? row.batchAccount : ""
+  const signer = typeof row.signer === "string" ? row.signer : ""
+  const publicKey = typeof row.publicKey === "string" ? row.publicKey : ""
+  const signature = typeof row.signature === "string" ? row.signature : ""
+  if (!batchAccount || !signer || !publicKey || !signature) return null
+  return { batchAccount, signer, publicKey, signature }
+}
+
+async function acceptanceValidated(blob: string) {
+  const payments = innerPaymentKinds(decode(blob) as Row)
+  if (!payments.mpt || !payments.rlusd) {
+    return { ok: false as const, confirmed: true, reason: "The acceptance is missing a payment." }
+  }
   const hashes = innerHashes(blob)
   return withClient(async (client) => {
-    let mpt = false
-    let rlusd = false
     for (const hash of hashes) {
       const inner = await readTx(client, hash)
       const result = inner ? transactionResult(inner) : null
@@ -1073,17 +1368,13 @@ async function paymentsValidated(blob: string) {
         }
         return { ok: false as const, confirmed: false, reason: "An inner transaction is not in a validated ledger yet." }
       }
-      const json = inner.tx_json as { TransactionType?: string; Amount?: Record<string, unknown> } | undefined
-      if (json?.TransactionType === "Payment" && json.Amount && "mpt_issuance_id" in json.Amount) mpt = true
-      if (json?.TransactionType === "Payment" && json.Amount && "currency" in json.Amount) rlusd = true
     }
-    if (!mpt || !rlusd) return { ok: false as const, confirmed: true, reason: "The batch did not validate both payments." }
     return { ok: true as const }
   })
 }
 
 async function settleValidated(supabase: Service, order: Row, blob: string) {
-  const payments = await paymentsValidated(blob)
+  const payments = await acceptanceValidated(blob)
   if (!payments.ok) {
     if (payments.confirmed) await failBid(supabase, order, payments.reason, true)
     else await supabase.from("sale_orders").update({ status: "submitted", updated_at: stamp() }).eq("id", order.id)
@@ -1137,28 +1428,27 @@ async function settleValidated(supabase: Service, order: Row, blob: string) {
   const roundId = offer.data?.round_id as string | undefined
   if (roundId) {
     await supabase.from("auction_rounds").update({ status: "settled", updated_at: stamp() }).eq("id", roundId)
-    await supabase.from("auction_tickets").update({ state: "spent" }).eq("round_id", roundId).eq("kind", "inner")
-    await supabase.from("auction_tickets").update({ state: "spent" }).eq("id", offer.data?.outer_ticket_id)
-    await supabase
-      .from("auction_tickets")
-      .update({ state: "released" })
-      .eq("round_id", roundId)
-      .eq("kind", "outer")
-      .neq("id", offer.data?.outer_ticket_id)
-      .in("state", ["available", "held", "attached"])
   }
 }
 
 async function failBid(supabase: Service, order: Row, reason: string, spentTicket: boolean) {
   await supabase.rpc("void_sale_order", { p_order_id: order.id, p_status: "failed", p_reason: reason })
   if (order.offer_id) {
-    await supabase.from("invoice_offers").update({ status: "failed" }).eq("id", order.offer_id).eq("status", "signed")
-    const offer = await supabase.from("invoice_offers").select("round_id, outer_ticket_id").eq("id", order.offer_id).maybeSingle()
-    if (offer.data) {
+    const offer = await supabase.from("invoice_offers").select("round_id").eq("id", order.offer_id).maybeSingle()
+    if (spentTicket && offer.data?.round_id) {
+      await supabase.from("invoice_offers").update({ status: "failed" }).eq("round_id", offer.data.round_id).eq("status", "signed")
       await supabase
-        .from("auction_tickets")
-        .update({ state: spentTicket ? "spent" : "released" })
-        .eq("id", offer.data.outer_ticket_id)
+        .from("auction_rounds")
+        .update({
+          status: "failed",
+          failure_reason: "The acceptance was included and failed, so the shared ticket was spent. Request quotes again.",
+          updated_at: stamp(),
+        })
+        .eq("id", offer.data.round_id)
+        .in("status", ["accepting", "submitted", "open"])
+      return
+    }
+    if (offer.data) {
       const round = await supabase.from("auction_rounds").select("deadline, status").eq("id", offer.data.round_id).maybeSingle()
       const ended = round.data?.deadline && new Date(String(round.data.deadline)).getTime() <= Date.now()
       await supabase
@@ -1179,12 +1469,16 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
   const [invoice, roundResult, duration] = await Promise.all([
     supabase
       .from("organisation_invoices")
-      .select("id, document_id, seller_organisation_id, buyer_organisation_id, face_value, currency, due_date, sold_price, repaid")
+      .select(
+        "id, document_id, seller_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, repaid, obligor:organisations!obligor_organisation_id(legal_name)",
+      )
       .eq("id", invoiceId)
       .maybeSingle(),
     supabase
       .from("auction_rounds")
-      .select("*")
+      .select(
+        "id, status, deadline, failure_reason, setup_signed, close_signed, auction_invitations(id, state), invoice_offers(id, invitation_id, status, rlusd_amount, brl_proceeds, signed_at)",
+      )
       .eq("invoice_id", invoiceId)
       .order("created_at", { ascending: false })
       .limit(1)
@@ -1195,42 +1489,41 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
   if (!invoice.data || invoice.data.seller_organisation_id !== organisationId) return null
   if (roundResult.error) throw new Error(roundResult.error.message)
   const round = roundResult.data
-  let eligibleCount = 0
-  let responseCount = 0
-  let best: { rlusd: number; proceeds: number; currency: string } | null = null
-  if (round) {
-    const [invitations, offers] = await Promise.all([
-      supabase.from("auction_invitations").select("id, state").eq("round_id", round.id),
-      supabase.from("invoice_offers").select("id, invitation_id, status, rlusd_amount, brl_proceeds, signed_at").eq("round_id", round.id),
-    ])
-    if (invitations.error) throw new Error(invitations.error.message)
-    if (offers.error) throw new Error(offers.error.message)
-    eligibleCount = (invitations.data ?? []).length
-    const responded = new Set<string>()
-    for (const invitation of invitations.data ?? []) {
-      if (invitation.state === "declined" || invitation.state === "ignored") responded.add(invitation.id as string)
-    }
-    for (const offer of offers.data ?? []) responded.add(offer.invitation_id as string)
-    responseCount = responded.size
-    const signed = rankBids(
-      (offers.data ?? [])
-        .filter((offer) => offer.status === "signed")
-        .map((offer) => ({
-          id: offer.id as string,
-          rlusdCents: Math.round(asNumber(offer.rlusd_amount) * 100),
-          signedAt: String(offer.signed_at),
-          rlusd: asNumber(offer.rlusd_amount),
-          proceeds: asNumber(offer.brl_proceeds),
-        })),
-    )
-    if (signed[0]) best = { rlusd: signed[0].rlusd, proceeds: signed[0].proceeds, currency: String(invoice.data.currency) }
+  const invitations = (round?.auction_invitations as { id: string; state: string }[] | null | undefined) ?? []
+  const offers =
+    (round?.invoice_offers as
+      | { id: string; invitation_id: string; status: string; rlusd_amount: unknown; brl_proceeds: unknown; signed_at: unknown }[]
+      | null
+      | undefined) ?? []
+  const eligibleCount = invitations.length
+  const responded = new Set<string>()
+  for (const invitation of invitations) {
+    if (invitation.state === "declined" || invitation.state === "ignored") responded.add(invitation.id)
   }
+  for (const offer of offers) responded.add(offer.invitation_id)
+  const responseCount = responded.size
+  const signed = rankBids(
+    offers
+      .filter((offer) => offer.status === "signed")
+      .map((offer) => ({
+        id: offer.id,
+        rlusdCents: Math.round(asNumber(offer.rlusd_amount) * 100),
+        signedAt: String(offer.signed_at),
+        rlusd: asNumber(offer.rlusd_amount),
+        proceeds: asNumber(offer.brl_proceeds),
+      })),
+  )
+  const obligor = invoice.data.obligor as { legal_name?: unknown } | { legal_name?: unknown }[] | null
+  const obligorRow = Array.isArray(obligor) ? obligor[0] : obligor
   return {
     invoice: {
       id: invoice.data.id as string,
       documentId: invoice.data.document_id as string,
+      customer: typeof obligorRow?.legal_name === "string" ? obligorRow.legal_name : "",
       face: asNumber(invoice.data.face_value),
       currency: invoice.data.currency as string,
+      risk: asNumber(invoice.data.risk_score),
+      issued: String(invoice.data.origination_date ?? "").slice(0, 10),
       due: String(invoice.data.due_date ?? ""),
       sold: Boolean(invoice.data.buyer_organisation_id),
       soldPrice: invoice.data.sold_price === null ? null : asNumber(invoice.data.sold_price),
@@ -1244,11 +1537,14 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
           deadline: (round.deadline as string | null) ?? null,
           failure: (round.failure_reason as string | null) ?? null,
           needsSignature: round.status === "setup_pending" && !round.setup_signed,
+          closeSigned: round.close_signed != null,
         }
       : null,
     eligibleCount,
     responseCount,
-    best,
+    best: signed[0]
+      ? { rlusd: signed[0].rlusd, proceeds: signed[0].proceeds, currency: String(invoice.data.currency) }
+      : null,
   }
 }
 
@@ -1334,7 +1630,8 @@ export async function loadInvestorBid(organisationId: string, invitationId: stri
   const list = await loadInvestorInvitations(organisationId)
   const row = list.rows.find((item) => item.id === invitationId)
   if (!row) return null
-  if (row.roundStatus !== "open" || row.offerStatus === "signed") {
+  const ended = row.deadline !== null && new Date(row.deadline).getTime() <= Date.now()
+  if (row.roundStatus !== "open" || row.offerStatus === "signed" || ended) {
     return { row, quote: null as null | { discount: number; proceeds: number; rlusd: number; rlusdText: string; days: number } }
   }
   const days = daysUntilDue(today(), row.due.slice(0, 10))
@@ -1349,14 +1646,19 @@ export async function sellerRounds(organisationId: string) {
   const supabase = createServiceClient()
   const { data, error } = await supabase
     .from("auction_rounds")
-    .select("invoice_id, status, created_at")
+    .select("invoice_id, status, deadline, created_at")
     .eq("seller_organisation_id", organisationId)
     .order("created_at", { ascending: false })
   if (error) throw new Error(error.message)
-  const byInvoice = new Map<string, string>()
+  const byInvoice = new Map<string, { status: string; deadline: string | null }>()
   for (const row of data ?? []) {
     const id = row.invoice_id as string
-    if (!byInvoice.has(id)) byInvoice.set(id, row.status as string)
+    if (!byInvoice.has(id)) {
+      byInvoice.set(id, {
+        status: row.status as string,
+        deadline: (row.deadline as string | null) ?? null,
+      })
+    }
   }
   return byInvoice
 }

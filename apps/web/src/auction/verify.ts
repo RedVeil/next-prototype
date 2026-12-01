@@ -42,8 +42,10 @@ function withoutSignature(tx: Record<string, unknown>) {
   return copy
 }
 
+// hashSignedTx accepts an empty SigningPubKey. The outer Batch has none until the seller signs it.
 export function payloadHash(tx: Record<string, unknown>) {
-  return hashes.hashSignedTx(encode(withoutSignature(tx) as never)).toUpperCase()
+  const canonical = { ...withoutSignature(tx), SigningPubKey: "" }
+  return hashes.hashSignedTx(encode(canonical as never)).toUpperCase()
 }
 
 function transactionFrom(payload: WalletSignPayload) {
@@ -84,6 +86,13 @@ function signatureHolds(message: string, signature: string, publicKey: string) {
   } catch {
     return false
   }
+}
+
+// Pre-BatchV1_1 signers covered only the flags and inner hashes. Mainnet rejects
+// that signature once the seller submits, so a successful Xaman screen is not enough.
+function legacyBatchMessage(flags: number, txIDs: string[]) {
+  const hexU32 = (value: number) => (value >>> 0).toString(16).padStart(8, "0")
+  return "42434800" + hexU32(flags) + hexU32(txIDs.length) + txIDs.join("")
 }
 
 export function verifyWalletSignature(
@@ -134,7 +143,16 @@ function batchSignerFrom(payload: WalletSignPayload, batchAccount: string): Batc
   for (const entry of signers) {
     if (!isRecord(entry) || !isRecord(entry.BatchSigner)) continue
     const signer = entry.BatchSigner
-    if (signer.Account !== batchAccount || !Array.isArray(signer.Signers)) continue
+    if (signer.Account !== batchAccount) continue
+    if (typeof signer.SigningPubKey === "string" && typeof signer.TxnSignature === "string") {
+      return {
+        batchAccount,
+        signer: batchAccount,
+        publicKey: signer.SigningPubKey,
+        signature: signer.TxnSignature,
+      }
+    }
+    if (!Array.isArray(signer.Signers)) continue
     const inner = signer.Signers[0]
     if (!isRecord(inner) || !isRecord(inner.Signer)) continue
     const signature = inner.Signer
@@ -187,8 +205,13 @@ export function verifyBatchAuthorization(
     flags: expected.flags,
     txIDs: expected.txIDs,
     batchAccount: expected.batchAccount,
-    signerAccount: expected.signer,
+    ...(expected.signer === expected.batchAccount ? {} : { signerAccount: expected.signer }),
   })
-  if (!signatureHolds(message, signature, publicKey)) reject("The wallet signature does not cover this bid.")
+  if (!signatureHolds(message, signature, publicKey)) {
+    if (signatureHolds(legacyBatchMessage(expected.flags, expected.txIDs), signature, publicKey)) {
+      reject("Xaman signed the old batch format. Update Xaman to 5.4.0 or newer and sign this bid again.")
+    }
+    reject("The wallet signature does not cover this bid.")
+  }
   return { batchAccount: expected.batchAccount, signer, publicKey, signature }
 }

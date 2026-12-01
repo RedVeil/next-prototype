@@ -4,7 +4,7 @@ This is the design record for the invoice platform. It is written so a person ca
 
 The sections through Open questions describe what is built. The target data model at the end is the agreed replacement. It is not built yet. Where they differ, the target model is the one to implement, and these earlier sections stay until that work lands.
 
-The web app signs in through Supabase Auth and writes companies, investors, and buckets to the database. The ledger bot generates multisig keys and submits provisioning on XRPL mainnet. It watches RLUSD deposits, and the investor signs withdrawals in Xaman. Seeds stay in the database for repayment. The auction and sale path never loads them. A separate scanner stores new eligible invoices. A seller starts an auction, investors sign their own RLUSD bids, and the seller signs the winning batch. One MPT is created for the invoice before bidding starts. `npm run sell` submits that stored blob and settles the invoice only after both inner payments validate. `npm run snapshot` records multisig balances for portfolio value. Repayment still uses the repayment bot. NFT repayment authority beyond that bot batch stays unwired.
+The home page signs in with a Xaman address matched to an identity and opens one dashboard. Signup stores that same address on the identity and on the organisation. That address is the organisation's XRPL account. The server prepares transactions and checks signatures. It does not hold a key. A separate scanner stores new eligible invoices. A seller starts an auction, investors sign their own RLUSD bids, and the seller signs the winning batch. One MPT is created for the invoice before bidding starts. `npm run sell` submits that stored blob and settles the invoice only after both inner payments validate. `npm run snapshot` records the wallet's RLUSD and the RLUSD committed to signed bids. Repayment is not wired.
 
 ## Decisions
 
@@ -32,7 +32,7 @@ The admin also sets a match filter: an allow-list of buyer tax ids, an allow-lis
 
 An invoice belongs to the selling company. It has an internal id and a document id, usually the NF-e id. The origin country is copied from the company. The currency is assigned by that country's rail. Brazil assigns BRL. The amount is what the buyer is charged in that currency. The product is the good or service on the invoice. A due date and installments are both optional. Installments are an ordered list of sequence, amount, and due date. The buyer can be linked to a directory row, and the invoice also stores the buyer name and tax id so a buyer who is not in the directory still has an identity. On insert, the company's industries and business description are copied onto the invoice.
 
-The sale status is unsold or sold. The lifecycle runs from submitted, through checks, scoring, listing, offer, acceptance, reservation, NFT issue, payout, repayment, and settlement. It can also end declined, expired, or failed. Reserved means RLUSD has moved from the investor's first multisig to the investor's second multisig. Settled means the central issuer has burned the NFT after full repayment.
+The sale status is unsold or sold. The lifecycle runs from submitted, through checks, scoring, listing, offer, acceptance, reservation, NFT issue, payout, repayment, and settlement. It can also end declined, expired, or failed. Reserved cash is RLUSD committed to signed bids. Settled means both inner payments of the accepted batch have validated.
 
 ### Risk ranges
 
@@ -62,42 +62,19 @@ A ticket hold is the only bid row written before a signature. Opening the wallet
 
 The bid is one `tfAllOrNothing` batch. The outer batch uses that bid's outer ticket. The seller's inner payment sends one MPT and uses the shared inner ticket. The investor's inner payment sends the locked RLUSD. The same batch locks the MPT. A deposit preauthorization is included only when the account requires it. `LastLedgerSequence` is the auction deadline plus a short submission margin.
 
-Before the seller is prompted, the investor's validated RLUSD balance, minus RLUSD already committed to other open signed offers, is compared with the bid. A shortfall skips that bid and does not submit it. The seller signs that exact batch. The sale order stores the signed blob only after the seller signature verifies. `npm run sell` submits that same blob. An unknown or retryable result submits it again. A confirmed inner failure marks that offer failed and the next signed bid can be accepted. The invoice buyer, sold price, and sold date are set only after both inner payments validate. The other offers are then lost. Pull asks the investor to sign a cancellation of their own inner sequence, marks that bid pulled, and does not spend the shared inner ticket. Decline and ignore are separate. Pulled and declined invitations count as responses. The deadline ends the round. A restart reuses the issuance while its outstanding amount is zero and requires a new ticket pool and new signatures.
+Before the seller is prompted, the investor's validated RLUSD balance, minus RLUSD already committed to other open signed offers, is compared with the bid. A shortfall skips that bid and does not submit it. The seller signs that exact batch. The sale order stores the signed blob only after the seller signature verifies. `npm run sell` submits that same blob. An unknown or retryable result submits it again. A confirmed inner failure marks that offer failed and the next signed bid can be accepted. The invoice buyer, sold price, and sold date are set only after both inner payments validate. The other offers are then lost. Pull asks the investor to sign a cancellation of their own inner sequence, marks that bid pulled, and does not spend the shared inner ticket. Decline and ignore are separate. Pulled and declined invitations count as responses. The deadline shows the round as expired. The seller signs one batch that releases the leftover tickets and destroys the invoice token. One leftover object is a single transaction. The round is marked expired after that transaction validates. A later round creates a new token and requires a new ticket pool and new signatures.
 
-The auction path does not load bot seeds. Repayment still does. That repayment authority is deferred: the repayment bot can claw the MPT back and pay the investor, and a broader repayment mandate is not part of this auction.
+The auction path signs with the connected wallet. It does not load a seed. Repayment is not wired.
 
 Exposure is one limit, either a flat USD amount or a percent of that investor's portfolio in USD. Each purchase adds the invoice's purchase amount in USD to the amount already used. If the next invoice would push the bucket over the limit, the matcher ignores that bucket for that invoice. The bucket stays active for a later invoice that still fits. Tenor and invoice size remain optional extra constraints.
 
-### The five multisigs and bot wallets
+### The organisation wallet
 
-Every accepted investor gets two XRPL multisig accounts. Three central multisigs are created once. Central governance is a signer on every other multisig. There is no shared bot key. Every multisig the backend signs for has its own bot wallet.
+Each organisation has one XRPL account: the classic address stored on `organisations.xrpl_address`. Signup copies it from the connected Xaman wallet onto the new identity and the new organisation. The connected identity address must equal that account before a transaction is signed. There is no organisation multisig, no governance account, no platform issuer, no repayment account, and no bot seed. Ripple's RLUSD issuer address stays. It is the public token issuer.
 
-Investor multisig 1 is the wallet. Signers are a new bot wallet, the investor's own XRPL account, and central governance. Quorum is 1, so the bot or the investor can authorize a transaction alone. It receives RLUSD deposits, holds invoice NFTs, receives RLUSD repayments, and sends reservation payments.
+The seller's wallet creates the invoice MPT. The investor's wallet pays RLUSD and receives the MPT. Both sign with their own keys. A bid is still a seller-owned batch. The investor's batch signer is a direct signature on their own account.
 
-Investor multisig 2 is the reservation account. Signers are central governance and a second bot wallet, different from the first. Quorum is 1 and is met by that bot alone. It only receives RLUSD reserved from that investor's first multisig. After the backend confirms the sale, that bot sends the funds out through Ripple Payments to pay the company.
-
-Central multisig 1 is governance. It is created once. Its only signer is the funder seed wallet, with quorum 1. It has no bot key. It is the co-owner on the other multisigs. Day-to-day payments do not wait on this quorum.
-
-Central multisig 2 is the issuer. It has its own bot wallet. It mints the invoice NFT to investor multisig 1 when a sale completes, and burns that NFT after the invoice is fully repaid. On XRPL the issuer account is the NFT contract.
-
-Central multisig 3 is repayment. It has its own bot wallet. Incoming invoice repayments arrive through Ripple Payments and are sent on as RLUSD to the investor multisig 1 that holds the matching NFT.
-
-Multisigs are not created when the investor submits the form. Acceptance, or an admin creating the investor directly, enqueues provisioning. A one-time setup does the same for the central issuer and central repayment. Compromising one seed cannot sign any other multisig.
-
-The backend routes work by id. Each ledger job names one bot wallet. Reserve uses that investor's first bot. Disbursement uses their second bot. Mint and burn use the issuer bot. Repayment uses the repayment bot. The seed is encrypted with a master key and stored where only the service role can read it. The web app and the admin screen never receive seeds, only addresses.
-
-Each multisig turns on XRPL deposit authorization. It can receive funds only from the addresses on its own allow-list. An admin can change that list per account.
-
-- Investor multisig 1: the investor's own account, and central repayment.
-- Investor multisig 2: that investor's multisig 1.
-- Central repayment: the Ripple Payments account for the active country rail.
-- Central issuer and central governance: the central funder, so fee XRP can be delivered. No other sender is authorized unless an admin adds one.
-
-### Investor RLUSD and pause
-
-An accepted investor has one screen for RLUSD on multisig 1. It deposits from the investor's own authorized account and withdraws unreserved RLUSD back to that same account. Funds already moved to multisig 2 are not part of this balance.
-
-The same screen pauses and resumes the bot. While paused, the ledger bot does not sign for either of that investor's bot wallets, including new reservations. A withdrawal is only submitted while the bot is paused, so the bot cannot reserve those funds at the same time. The investor's own signer on multisig 1 authorizes the withdrawal. Resuming the bot allows matching again.
+Reserved cash is the sum of `rlusd_amount` on that organisation's `invoice_offers` rows with status `signed`. Available cash is the RLUSD on the organisation wallet minus that sum, and it does not go below zero. A later reading can replace the reserved figure with RLUSD locked in XRPL offers. Repayment is not designed yet. Later automation would require the user to give that organisation's private key to a TEE.
 
 ### Country rails
 
@@ -113,17 +90,11 @@ Admin has one list of every invoice and its lifecycle status. Tokenised invoices
 
 Admin has one page for the risk engine, matcher, ledger bot, payouts, the country rail, and the funder, plus every bot wallet. Each service shows uptime from its heartbeat. Each bot wallet shows remaining XRP and XRP spent on network fees. Admin can fund a wallet by hand. The funder does the same when a wallet falls below its threshold, once that process is running. This slice shows the page and the stored fields.
 
-The ledger-job page lists real jobs. The bot submits `provision_investor_multisigs` and refuses every other job type. The payout page stays an empty state and does not send money.
+The payout page stays an empty state and does not send money. Platform multisig, bot, and ledger-job tables are dropped.
 
 ## What is live
 
-Supabase Auth signs companies and investors in with email and password. Company onboarding writes a pending company. Investor onboarding writes a pending investor and that investor's own XRPL address. Admin can accept either party, stop or allow access, set the company risk range, add a company or investor directly, and open or close new applications. An accepted investor, or one added by admin, gets a queued `provision_investor_multisigs` job.
-
-The ledger bot polls that job. It generates a bot wallet per multisig, encrypts the seed with `BOT_WALLET_MASTER_KEY`, and stores it where only the service role can read it. `XRPL_FUNDER_SEED` pays the XRP reserve from the bot process only. The web app does not read that seed and does not send it to the browser. Provisioning submits `SignerListSet`, deposit authorization, and an RLUSD trust line to the official issuer `rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De`. A separate hand-run bootstrap does the same for central governance, the issuer, and repayment. Governance's signer is the `XRPL_FUNDER_SEED` account, with quorum 1. That seed is not copied into `team_signer_keys` or a bot wallet.
-
-The bot records RLUSD deposits into investor multisig 1 when the sender is the investor's own address and the issuer is the official RLUSD issuer. The investor pauses their bot, then signs a withdrawal back to that same address in Xaman. The server checks the pause, the balance, the signer, the destination, and the amount, then submits the investor-signed payment. A pasted signed blob uses the same checks. The bot wallet does not sign the withdrawal.
-
-Buckets are created, edited, paused, and deleted in the database for the signed-in investor.
+The home page asks the visitor to connect with Xaman. The server looks up `identities.xrpl_address`. One match sets the `portal-user` cookie and opens `/dashboard`. That page shows the organisation's portfolio in RLUSD: available cash, reserved cash, bought invoices, reserved invoices, and available invoices, with a split bar and separate cash and invoice totals. Under those cards, Active auctions is selected and loaded with the page. History and Stats load the first time each one is opened, and every section refreshes that copy the next time it is opened. Mandates and Portfolio are included when the organisation invests. Portfolio lists the invoices that organisation bought, with unpaid ones under Outstanding and repaid ones under Repaid. Invoices is included when it sells. The seller and investor auction pages open for that signed-in organisation when it has the matching role, and still open from the demo role cookie when it does not. No match opens `/signup`, which creates an identity, an organisation, and both roles from the connected address. More than one identity with the same address stays on the home page with an error. The cookie stores that identity id. The address is the one the Xaman adapter reports, and the server does not check a signature. Investor and seller pages still sign in by choosing a demo user. Company onboarding writes a pending company. Investor onboarding writes a pending investor and that investor's own XRPL address. Admin can accept either party, stop or allow access, set the company risk range, add a company or investor directly, and open or close new applications. Buckets are created, edited, paused, and deleted in the database for the signed-in investor.
 
 A signed-in investor can open Market and filter by country, industry, invoice currency, company, and risk score. Every option in those lists starts selected. Turning one off stays off. Each list is a dropdown with select all, deselect all, and select only. The company dropdown searches by legal name or company id and lists every organisation that is not only an investor, including one that both invests and sells. Each list matches any option still on, and a row must pass every list. Invoice totals use the seller's country and industries, the invoice's currency and score, and a selected company as seller or obligor. The risk range starts at 0–10000. Each bucket feature toggle, starting with Insured and Seller Buy-Back, starts on Any. Has requires the bucket's toggle to be Has, Has not requires it to be Has not, and every toggle applies. Any ignores that toggle. Active buckets that overlap the region, industry, currency, and risk filters, and that pass every toggle, contribute their APR and remaining USD capacity, without listing each bucket or a bucket count. Create bucket opens the same three choices, already set from the page, so the investor enters the APR and exposure limit. A bucket stores Has and Has not. Any is not stored. The average and median APR are weighted by each bucket's remaining capacity. A company page shows that organisation's profile and separate seller and obligor invoice analytics, including products from invoice lines. The page does not store due diligence documents or credit ratings.
 
@@ -133,7 +104,7 @@ The seller requests quotes from the invoice list. The auction screen shows the c
 
 ## What still refuses
 
-The accepted-invoice sale is the seller-signed auction batch from `npm run sell`, not a ledger job. Repayment remains a separate bot-signed batch. `submitLedgerJob` still refuses every job other than investor provisioning: reserve, sale perfection, NFT mint, company disbursement, repayment, and NFT burn. The package helper `submitTransaction` still throws. Builders for those unsigned payments, mints, and burns do not hold seeds.
+The accepted-invoice sale is the seller-signed auction batch from `npm run sell`. Repayment is not wired. Builders for unsigned payments, mints, and burns do not hold seeds.
 
 Sold, portfolio, connections, risk, and payout screens stay routed and render an empty state. The company dashboard, the admin view of that company, and the invoice list show stored invoices that are still open, and invoices that are already sold. There are no demo companies, investors, invoices, or balances. NF-e lookup, Open Finance, a KYB provider, scoring, NFT mint and burn, sale perfection, Ripple Payments, PIX, and repayment collection are not running. Payouts do not send money. The funder records a threshold and does not send XRP on its own.
 
@@ -151,11 +122,11 @@ A failed bid does not mark the invoice sold and does not clear its issuance id. 
 
 ### XRPL constraints
 
-Accounts that hold RLUSD need a trust line to the RLUSD issuer. Each multisig needs its own XRP reserve, in addition to the bot wallets the funder tops up. The invoice NFT is not yet specified as non-transferable, so an investor signer could move it off multisig 1. Quorum 1 means that investor's bot key can move unreserved RLUSD on multisig 1 while the bot is not paused. The single master key decrypts every bot seed stored in the database.
+Accounts that hold RLUSD need a trust line to the RLUSD issuer. The organisation wallet pays its own XRP reserve and fees. The same wallet's sequence is shared with the owner's other transactions.
 
 ## Target data model
 
-This is the model to build toward. The live schema still has separate company, investor, and buyer tables, two investor multisigs, a risk range, and a bucket criteria mode. The replacement tables are added beside those. Live `invoices`, `buckets`, and `portfolio_snapshots` keep their names, so the replacement copies are `organisation_invoices`, `organisation_buckets`, and `organisation_portfolio_snapshots`.
+This is the model to build toward. The live schema still has separate company, investor, and buyer tables, a risk range, and a bucket criteria mode. The replacement tables are added beside those. Live `invoices`, `buckets`, and `portfolio_snapshots` keep their names, so the replacement copies are `organisation_invoices`, `organisation_buckets`, and `organisation_portfolio_snapshots`. Platform multisig and bot tables are gone.
 
 ### Organisations
 
@@ -179,25 +150,17 @@ An identity has its own id, a login label, a username, and an optional XRPL addr
 
 Membership links an identity to an organisation. One identity links to one organisation. Several identities can link to the same organisation. `membership_roles` records `seller` or `investor` on that membership. An obligor created from an invoice has an organisation and no identity until someone signs up.
 
-### One multisig and one bot
+### One wallet
 
-Each organisation has one multisig, whether it sells or invests. The row stores the organisation, a type, the classic address (empty until created), a quorum, and a status of `not_created`, `live`, or `paused`. The type is `org`, `governance`, `issuer`, or `repayment`. The three central accounts use this same table with no organisation. Governance has no bot. Its only signer is the connected admin wallet, with quorum 1. Issuer and repayment each get a new bot and the governance account as signers, with quorum 1 of those two.
-
-Signers on the organisation multisig are a new bot and the user wallets chosen in the admin form. Each signer has weight 1. Quorum is 1, so any one signer can authorize a transaction. `paused` means the bot does not sign, which is when a signer can withdraw the RLUSD still on this account.
-
-The admin creates that multisig from the organisations tab. The connected admin wallet, through xrpl-connect, signs two XRP payments: one funds the new multisig, and one funds the bot with the base reserve so the bot account exists. The server then submits the signer list, turns on deposit authorization, and preauthorizes the selected wallets, the bot, and the repayment multisig when that account already exists on the ledger. Outgoing transfers are limited to those same addresses by rows on `org_multisig_destinations`. The setup key is disabled and deleted. The bot seed stays encrypted. The browser receives addresses only.
-
-One bot signs for each multisig the backend signs for. The investor, the issuer, and repayment each get their own. The bot row stores the address, the encrypted seed, and the multisig it signs for. The web app only sees the address. The investor bot's address is also where reserved RLUSD sits.
-
-A reserve is that bot signing an RLUSD payment from the investor multisig to its own address. A payout is that bot sending that RLUSD on through Ripple Payments. Only the investor multisig should be allowed to pay into the bot account. There is no second investor multisig. Reserved funds on the bot account cannot be recovered by governance if that seed is lost. A full copy of every bot seed, together with the master key, can spend every account those bots sign. Quorum stays 1, so governance does not have to approve each payment.
+Each organisation stores one classic address on `organisations.xrpl_address`. Signup sets it from the connected wallet. The same address is stored on the identity. Signing requires those two addresses to match. There is no multisig table, no bot table, and no stored seed.
 
 ### Portfolio snapshots
 
-The available and reserved amounts shown to a user are read from the wallets. Available RLUSD is the balance on the organisation multisig. Reserved RLUSD is the balance on that multisig's bot. An organisation with no multisig address still shows its latest stored available balance.
+Available RLUSD is the balance on the organisation wallet minus the RLUSD on signed bids. Reserved RLUSD is that signed-bid sum. An organisation with no address shows zero available cash. Signed bids still count as reserved.
 
-`npm run snapshot` runs every 5 minutes. For each organisation whose multisig is live or paused and has an address, it reads those two balances and the unpaid remainder of invoices that organisation bought, converted to RLUSD. It inserts one snapshot: available, reserved, outstanding, and the portfolio as the sum of those three. The investor page writes the same row when that organisation's latest snapshot is older than 5 minutes. The portfolio chart and a bucket's percent-of-portfolio limit use these rows. Invoice face amounts stay in the invoice currency and do not enter the total until that conversion.
+`npm run snapshot` runs every 5 minutes. For each organisation with a classic address, it reads that wallet's RLUSD and the signed bids, and the unpaid remainder of invoices that organisation bought, converted to RLUSD. It inserts one snapshot: available, reserved, outstanding, and the portfolio as the sum of those three. The investor page writes the same row when that organisation's latest snapshot is older than 5 minutes. The portfolio chart and a bucket's percent-of-portfolio limit use these rows. Invoice face amounts stay in the invoice currency and do not enter the total until that conversion.
 
-Accepting a sale checks the latest stored available balance, minus RLUSD already committed to an open sale of that investor. It does not rewrite the snapshot. The next reading replaces available and reserved with the wallets again. The sandbox can still record a balance by hand. That inserts one snapshot and does not submit anything to XRPL. The next reading overwrites the wallet fields. Add multisig funds the new multisig and the bot from the connected admin wallet and stores both addresses on the organisation.
+The sandbox can still record a balance by hand. That inserts one snapshot and does not submit anything to XRPL. The next reading overwrites available and reserved from the wallet and the signed bids.
 
 ### Invoices
 

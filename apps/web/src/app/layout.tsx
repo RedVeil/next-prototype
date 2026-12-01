@@ -1,8 +1,6 @@
 import type { Metadata } from "next"
 import { Geist, Geist_Mono } from "next/font/google"
-import { TopNav } from "./nav"
-import { loadNavProfile } from "./portal/nav-profile"
-import { Sidebar } from "./sidebar"
+import { WalletProviders } from "./sandbox/wallet-provider"
 import "./globals.css"
 
 const geistSans = Geist({
@@ -17,23 +15,29 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: "Antecipa",
-  description: "Database connection",
+  description: "Sign in with Xaman",
 }
 
-export default async function RootLayout({ children }: LayoutProps<"/">) {
-  const profile = await loadNavProfile()
+function walletNetwork(): "mainnet" | "testnet" | "devnet" {
+  const network = process.env.XRPL_NETWORK
+  if (network === "testnet" || network === "devnet") return network
+  return "mainnet"
+}
 
+export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="flex min-h-full flex-col">
-        <TopNav profile={profile} />
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-          <Sidebar />
-          <div className="flex min-w-0 flex-1 flex-col">{children}</div>
-        </div>
+        <WalletProviders
+          network={walletNetwork()}
+          xamanApiKey={process.env.XUMM_API_KEY ?? ""}
+          walletConnectProjectId={process.env.WALLETCONNECT_PROJECT_ID ?? ""}
+        >
+          <div className="flex min-h-0 flex-1 flex-col">{children}</div>
+        </WalletProviders>
       </body>
     </html>
   )

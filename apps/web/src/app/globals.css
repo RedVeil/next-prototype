@@ -40,3 +40,14 @@ button {
 button:disabled {
   cursor: not-allowed;
 }
+
+/* The connector stays mounted so Log in can open its modal. Its own launcher is not used. */
+xrpl-wallet-connector {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+xrpl-wallet-connector::part(connect-button) {
+  display: none;
+}

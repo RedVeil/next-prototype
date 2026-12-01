@@ -1,8 +1,10 @@
-import Link from "next/link"
+"use client"
+
+import type { FormEvent } from "react"
 import type { MarketData } from "./market-data"
 import { CreateMarketBucket, type MarketBucketDraft } from "./market-bucket"
 import { FilterDropdown } from "./market-filters"
-import { RISK_HIGH_DEFAULT, RISK_LOW_DEFAULT, marketFiltersActive, type MarketQuery } from "./market-query"
+import { RISK_HIGH_DEFAULT, RISK_LOW_DEFAULT, marketFiltersActive, parseMarketQuery, type MarketQuery } from "./market-query"
 import { AmountByDayChart, CapacityChart, FaceByRiskChart, InvoiceStatsGrid, joinList } from "./market-present"
 import { capacityLadder } from "./market-stats"
 
@@ -47,7 +49,32 @@ function bucketDraft(query: MarketQuery, data: MarketData): MarketBucketDraft {
   }
 }
 
-export function MarketExplorer({ query, data }: { query: MarketQuery; data: MarketData }) {
+function formRecord(form: FormData) {
+  const grouped = new Map<string, string[]>()
+  for (const [key, value] of form.entries()) {
+    if (typeof value !== "string") continue
+    const current = grouped.get(key)
+    if (current) current.push(value)
+    else grouped.set(key, [value])
+  }
+  const record: Record<string, string | string[]> = {}
+  for (const [key, values] of grouped) record[key] = values.length === 1 ? values[0] : values
+  return record
+}
+
+export function MarketExplorer({
+  query,
+  data,
+  pending = false,
+  onApply,
+  onCompany,
+}: {
+  query: MarketQuery
+  data: MarketData
+  pending?: boolean
+  onApply: (query: MarketQuery) => void
+  onCompany: (id: string) => void
+}) {
   const active = marketFiltersActive(query)
   const draft = bucketDraft(query, data)
   const capacityLevels = capacityLadder(
@@ -56,15 +83,20 @@ export function MarketExplorer({ query, data }: { query: MarketQuery; data: Mark
     ),
   )
 
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    onApply(parseMarketQuery(formRecord(new FormData(event.currentTarget))))
+  }
+
   return (
-    <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-6 py-8">
-      <h1 className="text-2xl font-semibold tracking-tight text-neutral-900">Market</h1>
+    <div>
+      <h2 className="text-lg font-semibold tracking-tight text-neutral-900">Market</h2>
       <p className="mt-1 text-sm text-neutral-500">
         Every option starts on. Turning one off keeps it off. A company or invoice must match every group, and any choice
         still on inside a group is enough.
       </p>
 
-      <form method="get" action="/investor/market" className="mt-6 rounded-lg border border-border bg-white p-5">
+      <form key={JSON.stringify(query)} onSubmit={onSubmit} className="mt-6 rounded-lg border border-border bg-white p-5">
         <input type="hidden" name="applied" value="1" />
         <div className="flex flex-wrap items-start gap-3">
           <FilterDropdown name="region" label="Region" options={textOptions(data.regions)} selected={data.checkedRegions} />
@@ -156,14 +188,14 @@ export function MarketExplorer({ query, data }: { query: MarketQuery; data: Mark
           </fieldset>
         </div>
         <div className="mt-5 flex flex-wrap items-center gap-4">
-          <button type="submit" className="h-10 rounded-md bg-neutral-900 px-4 text-sm font-medium text-white">
-            Apply
+          <button type="submit" disabled={pending} className="h-10 rounded-md bg-neutral-900 px-4 text-sm font-medium text-white disabled:opacity-60">
+            {pending ? "Applying" : "Apply"}
           </button>
           <CreateMarketBucket draft={draft} features={data.features} />
           {active ? (
-            <Link href="/investor/market" className="text-sm font-medium text-neutral-900 underline">
+            <button type="button" onClick={() => onApply(parseMarketQuery({}))} className="text-sm font-medium text-neutral-900 underline">
               Clear
-            </Link>
+            </button>
           ) : null}
         </div>
       </form>
@@ -249,9 +281,9 @@ export function MarketExplorer({ query, data }: { query: MarketQuery; data: Mark
                 {data.companies.map((company) => (
                   <tr key={company.id} className="border-b border-border last:border-0">
                     <td className="px-4 py-3">
-                      <Link href={`/investor/companies/${company.id}`} className="font-medium text-neutral-900 underline">
+                      <button type="button" onClick={() => onCompany(company.id)} className="font-medium text-neutral-900 underline">
                         {company.legalName}
-                      </Link>
+                      </button>
                     </td>
                     <td className="px-4 py-3">{company.companyId}</td>
                     <td className="px-4 py-3">{company.country}</td>
@@ -265,6 +297,6 @@ export function MarketExplorer({ query, data }: { query: MarketQuery; data: Mark
           </div>
         )}
       </section>
-    </main>
+    </div>
   )
 }

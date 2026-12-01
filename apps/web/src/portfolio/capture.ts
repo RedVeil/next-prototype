@@ -1,4 +1,5 @@
 import { loadUsdRate } from "@/app/match/rate"
+import { isValidClassicAddress } from "xrpl"
 import { roundMoney, toRlusd } from "@/app/sandbox/settle"
 import { createServiceClient } from "@/lib/supabase/service"
 import { rlusdBalances } from "./balances"
@@ -9,8 +10,7 @@ export const SNAPSHOT_INTERVAL_MS = 5 * 60 * 1000
 
 type WalletRow = {
   organisationId: string
-  multisig: string
-  bot: string
+  account: string
 }
 
 type SnapshotPoint = {
@@ -44,42 +44,33 @@ function outstandingRlusd(holdings: InvoiceHolding[], rate: number | null, previ
   return roundMoney(total)
 }
 
-async function wallets(supabase: ServiceClient, organisationId?: string) {
-  let multisigQuery = supabase
-    .from("multisigs")
-    .select("id, organisation_id, address, status")
-    .eq("type", "org")
-    .in("status", ["live", "paused"])
-  if (organisationId) multisigQuery = multisigQuery.eq("organisation_id", organisationId)
-  const multisigs = await multisigQuery
-  if (multisigs.error) throw new Error(multisigs.error.message)
-
-  const rows = (multisigs.data ?? []).filter((row) => typeof row.address === "string" && row.address.length > 0)
-  const ids = rows.map((row) => row.id as string)
-  const bots =
-    ids.length === 0
-      ? { data: [], error: null }
-      : await supabase.from("bots").select("multisig_id, address").in("multisig_id", ids)
-  if (bots.error) throw new Error(bots.error.message)
-  const botByMultisig = new Map<string, string>()
-  for (const bot of bots.data ?? []) {
-    const multisigId = bot.multisig_id as string | null
-    const address = (bot.address as string | null) ?? ""
-    if (!multisigId || !address || botByMultisig.has(multisigId)) continue
-    botByMultisig.set(multisigId, address)
+async function reservedByOrganisation(supabase: ServiceClient, organisationIds: string[]) {
+  const reserved = new Map<string, number>()
+  if (organisationIds.length === 0) return reserved
+  const offers = await supabase
+    .from("invoice_offers")
+    .select("investor_organisation_id, rlusd_amount")
+    .in("investor_organisation_id", organisationIds)
+    .eq("status", "signed")
+  if (offers.error && !offers.error.message.includes("invoice_offers")) throw new Error(offers.error.message)
+  for (const row of offers.data ?? []) {
+    const id = row.investor_organisation_id as string
+    reserved.set(id, (reserved.get(id) ?? 0) + num(row.rlusd_amount))
   }
+  for (const id of organisationIds) reserved.set(id, roundMoney(reserved.get(id) ?? 0))
+  return reserved
+}
 
+async function wallets(supabase: ServiceClient, organisationId?: string) {
+  let query = supabase.from("organisations").select("id, xrpl_address")
+  if (organisationId) query = query.eq("id", organisationId)
+  const organisations = await query
+  if (organisations.error) throw new Error(organisations.error.message)
   const listed: WalletRow[] = []
-  const seen = new Set<string>()
-  for (const row of rows) {
-    const id = row.organisation_id as string | null
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    listed.push({
-      organisationId: id,
-      multisig: row.address as string,
-      bot: botByMultisig.get(row.id as string) ?? "",
-    })
+  for (const row of organisations.data ?? []) {
+    const account = typeof row.xrpl_address === "string" ? row.xrpl_address : ""
+    if (!isValidClassicAddress(account)) continue
+    listed.push({ organisationId: row.id as string, account })
   }
   return listed
 }
@@ -137,6 +128,7 @@ async function insertSnapshots(
   supabase: ServiceClient,
   rows: WalletRow[],
   balances: Map<string, number>,
+  reservedBids: Map<string, number>,
   latest: Map<string, SnapshotPoint>,
   owned: Map<string, InvoiceHolding[]>,
   rate: number | null,
@@ -144,8 +136,9 @@ async function insertSnapshots(
   if (rows.length === 0) return 0
   const capturedAt = new Date().toISOString()
   const inserts = rows.map((wallet) => {
-    const available = balances.get(wallet.multisig) ?? 0
-    const reserved = wallet.bot ? (balances.get(wallet.bot) ?? 0) : 0
+    const balance = balances.get(wallet.account) ?? 0
+    const reserved = reservedBids.get(wallet.organisationId) ?? 0
+    const available = roundMoney(Math.max(0, balance - reserved))
     const outstanding = outstandingRlusd(owned.get(wallet.organisationId) ?? [], rate, latest.get(wallet.organisationId)?.outstanding ?? 0)
     return {
       organisation_id: wallet.organisationId,
@@ -166,21 +159,28 @@ export async function captureDueSnapshots(supabase = createServiceClient()) {
   const latest = await latestSnapshots(supabase, listed.map((wallet) => wallet.organisationId))
   const ready = due(listed, latest, Date.now())
   if (ready.length === 0) return 0
-  const balances = await rlusdBalances(ready.flatMap((wallet) => (wallet.bot ? [wallet.multisig, wallet.bot] : [wallet.multisig])))
-  const rate = await loadUsdRate()
-  const owned = await holdings(supabase, ready.map((wallet) => wallet.organisationId))
-  return insertSnapshots(supabase, ready, balances, latest, owned, rate)
+  const ids = ready.map((wallet) => wallet.organisationId)
+  const [balances, reservedBids, rate, owned] = await Promise.all([
+    rlusdBalances(ready.map((wallet) => wallet.account)),
+    reservedByOrganisation(supabase, ids),
+    loadUsdRate(),
+    holdings(supabase, ids),
+  ])
+  return insertSnapshots(supabase, ready, balances, reservedBids, latest, owned, rate)
 }
 
 export async function captureOrganisationNow(supabase: ServiceClient, organisationId: string) {
   const listed = await wallets(supabase, organisationId)
   const wallet = listed[0]
-  if (!wallet) throw new Error("This organisation has no multisig.")
+  if (!wallet) throw new Error("This organisation has no wallet.")
   const latest = await latestSnapshots(supabase, [organisationId])
-  const balances = await rlusdBalances(wallet.bot ? [wallet.multisig, wallet.bot] : [wallet.multisig])
-  const rate = await loadUsdRate()
-  const owned = await holdings(supabase, [organisationId])
-  await insertSnapshots(supabase, [wallet], balances, latest, owned, rate)
+  const [balances, reservedBids, rate, owned] = await Promise.all([
+    rlusdBalances([wallet.account]),
+    reservedByOrganisation(supabase, [organisationId]),
+    loadUsdRate(),
+    holdings(supabase, [organisationId]),
+  ])
+  await insertSnapshots(supabase, [wallet], balances, reservedBids, latest, owned, rate)
 }
 
 export async function readDisplayedFunds(supabase: ServiceClient, organisationId: string) {
@@ -188,14 +188,18 @@ export async function readDisplayedFunds(supabase: ServiceClient, organisationId
   const wallet = listed[0]
   if (!wallet) return null
   const latest = await latestSnapshots(supabase, [organisationId])
-  const balances = await rlusdBalances(wallet.bot ? [wallet.multisig, wallet.bot] : [wallet.multisig])
-  const available = balances.get(wallet.multisig) ?? 0
-  const reserved = wallet.bot ? (balances.get(wallet.bot) ?? 0) : 0
+  const [balances, reservedBids] = await Promise.all([
+    rlusdBalances([wallet.account]),
+    reservedByOrganisation(supabase, [organisationId]),
+  ])
+  const balance = balances.get(wallet.account) ?? 0
+  const reserved = reservedBids.get(organisationId) ?? 0
+  const available = roundMoney(Math.max(0, balance - reserved))
   const point = latest.get(organisationId)
   if (!point || Date.now() - Date.parse(point.capturedAt) >= SNAPSHOT_INTERVAL_MS) {
     const rate = await loadUsdRate()
     const owned = await holdings(supabase, [organisationId])
-    await insertSnapshots(supabase, [wallet], balances, latest, owned, rate)
+    await insertSnapshots(supabase, [wallet], balances, reservedBids, latest, owned, rate)
   }
-  return { available, reserved }
+  return { available, reserved, balance }
 }
