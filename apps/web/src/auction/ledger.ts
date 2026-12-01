@@ -1,6 +1,5 @@
 import { isRlusdCurrency, RLUSD_ISSUER } from "../ledger/rlusd"
-import { issuanceIdFromMeta, mptIssuanceId, submitDisposition, transactionResult } from "../sale/batch"
-import { Client, decode, encode, hashes, type Transaction } from "xrpl"
+import { Client, decode, decodeAccountID, encode, hashes, type Transaction } from "xrpl"
 
 const DEPOSIT_AUTH = 0x01000000
 
@@ -21,6 +20,47 @@ function rippledCode(error: unknown) {
   const data = error.data
   if (!data || typeof data !== "object" || !("error" in data)) return null
   return typeof data.error === "string" ? data.error : null
+}
+
+export function mptIssuanceId(sequence: number, issuer: string) {
+  const account = Buffer.from(decodeAccountID(issuer))
+  const encoded = Buffer.alloc(4)
+  encoded.writeUInt32BE(sequence)
+  return Buffer.concat([encoded, account]).toString("hex").toUpperCase()
+}
+
+export function submitDisposition(engine: string) {
+  if (engine.startsWith("tes") || engine === "terQUEUED" || engine === "terPRE_SEQ") return "accepted" as const
+  if (engine.startsWith("ter") || engine.startsWith("tel")) return "retry" as const
+  if (engine === "tefPAST_SEQ") return "sequence" as const
+  if (engine === "tefMAX_LEDGER") return "expired" as const
+  return "reject" as const
+}
+
+export function transactionResult(tx: { meta?: unknown }) {
+  if (!tx.meta || typeof tx.meta !== "object") return null
+  const result = (tx.meta as { TransactionResult?: unknown }).TransactionResult
+  return typeof result === "string" ? result : null
+}
+
+export function issuanceIdFromMeta(value: unknown): string | null {
+  if (!value || typeof value !== "object") return null
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = issuanceIdFromMeta(item)
+      if (found) return found
+    }
+    return null
+  }
+  const record = value as Record<string, unknown>
+  if (typeof record.mpt_issuance_id === "string" && /^[0-9A-Fa-f]{48}$/.test(record.mpt_issuance_id)) {
+    return record.mpt_issuance_id.toUpperCase()
+  }
+  for (const item of Object.values(record)) {
+    const found = issuanceIdFromMeta(item)
+    if (found) return found
+  }
+  return null
 }
 
 export async function readAccount(client: Client, account: string, role: string): Promise<AccountFacts> {

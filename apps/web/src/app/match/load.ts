@@ -1,10 +1,5 @@
-import { loadBucketFeatureLinks } from "@/lib/bucket-features"
 import { createServiceClient } from "@/lib/supabase/service"
 import { earlierSaleCooldownMinutes, type MatchBucket, type MatchInvoice } from "./match"
-
-export type ListedBucket = MatchBucket & {
-  features: string[]
-}
 
 function asNumber(value: unknown) {
   const number = Number(value)
@@ -25,7 +20,7 @@ export async function loadCatalogue() {
   const supabase = createServiceClient()
   const cooldownMinutes = earlierSaleCooldownMinutes()
   const failedSince = new Date(Date.now() - cooldownMinutes * 60_000).toISOString()
-  const [organisations, links, industries, invoices, buckets, features, linksFeatures, snapshots, failedSales] =
+  const [organisations, links, industries, invoices, buckets, snapshots, failedSales] =
     await Promise.all([
       supabase.from("organisations").select("id, legal_name, country"),
       supabase.from("organisation_industries").select("organisation_id, industry_id"),
@@ -37,8 +32,6 @@ export async function loadCatalogue() {
         )
         .order("created_at", { ascending: true }),
       supabase.from("organisation_buckets").select("*").order("created_at", { ascending: true }),
-      supabase.from("bucket_features").select("id, name"),
-      loadBucketFeatureLinks(supabase),
       supabase
         .from("organisation_portfolio_snapshots")
         .select("organisation_id, portfolio_rlusd, captured_at")
@@ -52,7 +45,7 @@ export async function loadCatalogue() {
             .gte("updated_at", failedSince),
     ])
 
-  const failed = [organisations, links, industries, invoices, buckets, features, snapshots, failedSales].find(
+  const failed = [organisations, links, industries, invoices, buckets, snapshots, failedSales].find(
     (result) => result.error,
   )
   if (failed?.error) throw new Error(failed.error.message)
@@ -73,16 +66,6 @@ export async function loadCatalogue() {
   const organisationCountry = new Map(
     (organisations.data ?? []).map((row) => [row.id as string, row.country as string]),
   )
-
-  const featureName = new Map((features.data ?? []).map((row) => [row.id as string, row.name as string]))
-  const featuresByBucket = new Map<string, string[]>()
-  for (const link of linksFeatures) {
-    const name = featureName.get(link.featureId)
-    if (!name) continue
-    const list = featuresByBucket.get(link.bucketId) ?? []
-    list.push(link.mode === "no" ? `no ${name}` : name)
-    featuresByBucket.set(link.bucketId, list)
-  }
 
   const portfolioByOrg = new Map<string, number>()
   for (const snapshot of snapshots.data ?? []) {
@@ -120,7 +103,7 @@ export async function loadCatalogue() {
     }
   })
 
-  const listedBuckets: ListedBucket[] = (buckets.data ?? []).map((row) => {
+  const listedBuckets: MatchBucket[] = (buckets.data ?? []).map((row) => {
     const organisationId = row.organisation_id as string
     const status = row.status === "paused" ? "paused" : "active"
     const exposureKind = row.exposure_kind === "portfolio_percent" ? "portfolio_percent" : "flat_usd"
@@ -145,7 +128,6 @@ export async function loadCatalogue() {
       exposureUsedUsd: asNumber(row.exposure_used_usd),
       portfolioRlusd: portfolioByOrg.get(organisationId) ?? null,
       organisationId,
-      features: featuresByBucket.get(row.id as string) ?? [],
     }
   })
 

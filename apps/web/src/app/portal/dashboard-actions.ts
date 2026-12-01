@@ -1,7 +1,7 @@
 "use server"
 
 import { revalidatePath } from "next/cache"
-import { createBucket, createInvoice, updateBucket, acceptInvoice, type ActionState } from "@/app/sandbox/actions"
+import { createBucket, createInvoice, updateBucket, type ActionState } from "@/app/sandbox/actions"
 import { createServiceClient } from "@/lib/supabase/service"
 import { actingOrganisation } from "./role-session"
 
@@ -100,30 +100,6 @@ export async function createSellerInvoice(_state: ActionState, formData: FormDat
   if ("error" in seller) return seller
   formData.set("seller_organisation_id", seller.organisationId)
   const result = await createInvoice(null, formData)
-  if (!result?.error) refreshPortals()
-  return result
-}
-
-export async function acceptSellerInvoice(_state: ActionState, formData: FormData): Promise<ActionState> {
-  const seller = await sellerOrganisation()
-  if ("error" in seller) return seller
-  const invoiceId = text(formData, "invoice_id")
-  if (!invoiceId) return { error: "Choose an invoice." }
-
-  const supabase = createServiceClient()
-  const { data: invoice, error } = await supabase
-    .from("organisation_invoices")
-    .select("seller_organisation_id, buyer_organisation_id, repaid")
-    .eq("id", invoiceId)
-    .maybeSingle()
-  if (error) return { error: error.message }
-  if (!invoice || invoice.seller_organisation_id !== seller.organisationId) {
-    return { error: "That invoice belongs to another seller." }
-  }
-  if (invoice.buyer_organisation_id) return { error: "This invoice is already sold." }
-  if (invoice.repaid) return { error: "This invoice is already repaid." }
-
-  const result = await acceptInvoice(null, formData)
   if (!result?.error) refreshPortals()
   return result
 }

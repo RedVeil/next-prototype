@@ -13,7 +13,6 @@ import {
   preparePull,
   recordClose,
   recordSetup,
-  releaseBid,
   setAuctionDuration,
   finishPull,
   settleAcceptance,
@@ -150,12 +149,6 @@ export async function startBid(invitationId: string) {
   const current = await investor()
   if (!signedIn(current)) return current
   return prepareBid(current.organisationId, current.identityId, invitationId)
-}
-
-export async function cancelHold(ticketId: string) {
-  const current = await investor()
-  if (!signedIn(current)) return current
-  return releaseBid(current.organisationId, ticketId)
 }
 
 export async function submitBid(invitationId: string, bid: WalletSignPayload | null) {

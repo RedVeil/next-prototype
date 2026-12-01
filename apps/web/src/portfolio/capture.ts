@@ -116,14 +116,6 @@ async function holdings(supabase: ServiceClient, organisationIds: string[]) {
   return byBuyer
 }
 
-function due(walletsToRead: WalletRow[], latest: Map<string, SnapshotPoint>, now: number) {
-  return walletsToRead.filter((wallet) => {
-    const point = latest.get(wallet.organisationId)
-    if (!point) return true
-    return now - Date.parse(point.capturedAt) >= SNAPSHOT_INTERVAL_MS
-  })
-}
-
 async function insertSnapshots(
   supabase: ServiceClient,
   rows: WalletRow[],
@@ -152,35 +144,6 @@ async function insertSnapshots(
   const { error } = await supabase.from("organisation_portfolio_snapshots").insert(inserts)
   if (error) throw new Error(error.message)
   return inserts.length
-}
-
-export async function captureDueSnapshots(supabase = createServiceClient()) {
-  const listed = await wallets(supabase)
-  const latest = await latestSnapshots(supabase, listed.map((wallet) => wallet.organisationId))
-  const ready = due(listed, latest, Date.now())
-  if (ready.length === 0) return 0
-  const ids = ready.map((wallet) => wallet.organisationId)
-  const [balances, reservedBids, rate, owned] = await Promise.all([
-    rlusdBalances(ready.map((wallet) => wallet.account)),
-    reservedByOrganisation(supabase, ids),
-    loadUsdRate(),
-    holdings(supabase, ids),
-  ])
-  return insertSnapshots(supabase, ready, balances, reservedBids, latest, owned, rate)
-}
-
-export async function captureOrganisationNow(supabase: ServiceClient, organisationId: string) {
-  const listed = await wallets(supabase, organisationId)
-  const wallet = listed[0]
-  if (!wallet) throw new Error("This organisation has no wallet.")
-  const latest = await latestSnapshots(supabase, [organisationId])
-  const [balances, reservedBids, rate, owned] = await Promise.all([
-    rlusdBalances([wallet.account]),
-    reservedByOrganisation(supabase, [organisationId]),
-    loadUsdRate(),
-    holdings(supabase, [organisationId]),
-  ])
-  await insertSnapshots(supabase, [wallet], balances, reservedBids, latest, owned, rate)
 }
 
 export async function readDisplayedFunds(supabase: ServiceClient, organisationId: string) {

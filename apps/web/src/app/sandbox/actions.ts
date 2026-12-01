@@ -1,8 +1,5 @@
 "use server"
 
-import { loadCatalogue } from "@/app/match/load"
-import { runMatch } from "@/app/match/match"
-import { frankfurterRate } from "@/app/match/rate"
 import { invoiceScore } from "@/app/risk/score"
 import { createServiceClient } from "@/lib/supabase/service"
 
@@ -820,39 +817,4 @@ export async function updateBucket(
   if (featureError) return { error: featureError }
 
   return { message: `Saved bucket ${read.input.name}.` }
-}
-
-export async function updateMatching(
-  _state: ActionState,
-  _formData: FormData,
-): Promise<ActionState> {
-  try {
-    const rate = await frankfurterRate()
-    const catalogue = await loadCatalogue()
-    const today = new Date().toISOString().slice(0, 10)
-    const outcomes = runMatch({
-      today,
-      rate,
-      invoices: catalogue.invoices,
-      buckets: catalogue.buckets,
-    })
-    const priced = outcomes.filter((item) => item.eligible.length > 0).length
-    return { message: `Listed eligible buckets for ${priced} invoices.` }
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "Matching did not run." }
-  }
-}
-
-export async function acceptInvoice(
-  _state: ActionState,
-  _formData: FormData,
-): Promise<ActionState> {
-  return { error: "Request quotes from the seller invoice list. Accepting a match does not sell the invoice." }
-}
-
-export async function repayInvoice(
-  _state: ActionState,
-  _formData: FormData,
-): Promise<ActionState> {
-  return { error: "Repayment is not available." }
 }

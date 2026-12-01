@@ -7,16 +7,13 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "typecheck": "next typegen && tsc --noEmit",
-    "sell": "tsx src/sale/run.ts",
-    "snapshot": "tsx src/portfolio/run.ts"
+    "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
     "@supabase/ssr": "0.10.2",
     "@supabase/supabase-js": "2.109.0",
     "@xrpl-commons/xrpl-connect-react": "1.0.0",
     "next": "16.4.6",
-    "pg": "8.23.1",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "ripple-keypairs": "2.1.0",
@@ -26,13 +23,11 @@
   "devDependencies": {
     "@tailwindcss/postcss": "4.3.3",
     "@types/node": "20.19.43",
-    "@types/pg": "8.23.1",
     "@types/react": "19.2.18",
     "@types/react-dom": "19.2.5",
     "eslint": "9.39.5",
     "eslint-config-next": "16.4.4",
     "tailwindcss": "4.3.3",
-    "tsx": "4.23.15",
     "typescript": "5.9.3"
   }
 }

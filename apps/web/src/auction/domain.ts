@@ -14,6 +14,7 @@ import {
   issuanceFromValidated,
   issuanceOutstanding,
   issuanceOutstandingIfPresent,
+  mptIssuanceId,
   openLedgerFee,
   readAccount,
   readTx,
@@ -21,6 +22,7 @@ import {
   reserves,
   signedHash,
   submitIdentical,
+  transactionResult,
   validatedLedger,
   waitForValidation,
 } from "./ledger"
@@ -39,7 +41,6 @@ import {
   ticketsFromInner,
 } from "./tx"
 import { payloadHash, SignatureRejection, verifyBatchAuthorization, verifyWalletSignature, type WalletSignPayload } from "./verify"
-import { mptIssuanceId, transactionResult } from "../sale/batch"
 
 type Service = ReturnType<typeof createServiceClient>
 type Row = Record<string, unknown>
@@ -647,23 +648,6 @@ export async function prepareBid(organisationId: string, identityId: string, inv
   }
 }
 
-export async function releaseBid(organisationId: string, ticketId: string) {
-  try {
-    const supabase = createServiceClient()
-    const ticket = await supabase.from("auction_tickets").select("id, prepared, state").eq("id", ticketId).maybeSingle()
-    if (ticket.error) return { error: ticket.error.message }
-    const prepared = ticket.data?.prepared as { investorId?: string } | null
-    if (!ticket.data || prepared?.investorId !== organisationId || ticket.data.state !== "held") {
-      return { error: "That ticket hold was not found." }
-    }
-    const { error } = await supabase.rpc("release_held_auction_ticket", { p_ticket_id: ticketId })
-    if (error) return { error: error.message }
-    return { message: "The ticket hold was released." }
-  } catch (error) {
-    return { error: fail(error, "The ticket hold could not be released.") }
-  }
-}
-
 export async function storeSignedBid(
   organisationId: string,
   identityId: string,
@@ -1129,12 +1113,6 @@ async function finishClose(supabase: Service, round: Row) {
   const roundId = round.id as string
   const offers = await supabase.from("invoice_offers").update({ status: "expired" }).eq("round_id", roundId).eq("status", "signed")
   if (offers.error) return { error: offers.error.message }
-  const tickets = await supabase
-    .from("auction_tickets")
-    .update({ state: "released" })
-    .eq("round_id", roundId)
-    .in("state", ["available", "held"])
-  if (tickets.error) return { error: tickets.error.message }
   const issuanceId = issuanceToClose(round)
   if (issuanceId) {
     const invoice = await supabase.from("organisation_invoices").select("mpt_issuance_id").eq("id", round.invoice_id).maybeSingle()
