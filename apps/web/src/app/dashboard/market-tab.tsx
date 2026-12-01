@@ -1,9 +1,7 @@
 "use client"
 
 import { useState } from "react"
-import { InvestorBidDialog } from "../portal/bid-dialog"
 import { CompanyProfileView } from "../portal/company-profile"
-import { InvestorInvitations } from "../portal/investor-invitations"
 import type { CompanyProfile } from "../portal/market-data"
 import { MarketExplorer } from "../portal/market-explorer"
 import { loadCompanyPanel, loadMarketPanel } from "./panels"
@@ -15,7 +13,6 @@ export function MarketTab({ initial, viewAddress }: { initial: MarketPayload; vi
   const [company, setCompany] = useState<CompanyProfile | null>(null)
   const [error, setError] = useState("")
   const [pending, setPending] = useState(false)
-  const [bidId, setBidId] = useState<string | null>(null)
 
   async function apply(query: MarketPayload["query"]) {
     setPending(true)
@@ -48,20 +45,14 @@ export function MarketTab({ initial, viewAddress }: { initial: MarketPayload; vi
       {company ? (
         <CompanyProfileView profile={company} onBack={() => setCompany(null)} />
       ) : (
-        <>
-          <InvestorInvitations notices={payload.invitations.notices} rows={payload.invitations.rows} onOpen={setBidId} />
-          <MarketExplorer
-            query={payload.query}
-            data={payload.data}
-            pending={pending}
-            onApply={(query) => void apply(query)}
-            onCompany={(id) => void openCompany(id)}
-          />
-        </>
+        <MarketExplorer
+          query={payload.query}
+          data={payload.data}
+          pending={pending}
+          onApply={(query) => void apply(query)}
+          onCompany={(id) => void openCompany(id)}
+        />
       )}
-      {bidId ? (
-        <InvestorBidDialog key={bidId} invitationId={bidId} onClose={() => setBidId(null)} onChanged={() => void apply(payload.query)} />
-      ) : null}
     </div>
   )
 }

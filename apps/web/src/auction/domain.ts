@@ -150,7 +150,8 @@ export async function openRound(organisationId: string, identityId: string, invo
     if (!row || row.seller_organisation_id !== organisationId) return { error: "That invoice belongs to another seller." }
     if (row.buyer_organisation_id) return { error: "This invoice is already sold." }
     if (row.repaid) return { error: "This invoice is already repaid." }
-    if (daysUntilDue(today(), String(row.due_date ?? "")) === null) return { error: "This invoice has no due date." }
+    const days = daysUntilDue(today(), String(row.due_date ?? ""))
+    if (days === null) return { error: "This invoice has no due date." }
 
     const existing = await supabase
       .from("auction_rounds")
@@ -175,6 +176,8 @@ export async function openRound(organisationId: string, identityId: string, invo
       }
     } else if (existing.data) {
       return { error: "This invoice already has an auction." }
+    } else if (days < 0) {
+      return { error: "This invoice is overdue." }
     }
 
     const party = await organisationParty(supabase, organisationId, identityId)

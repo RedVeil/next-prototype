@@ -1,7 +1,9 @@
 "use client"
 
 import { useState, type FormEvent, type ReactNode } from "react"
-import { formatDateOnly } from "./format"
+import { daysUntilDue } from "@/app/match/match"
+import { formatDateOnly, formatInvoiceDuration } from "./format"
+import { useLocalDate } from "./local-date"
 import { MoneyGroup } from "./money-value"
 import { RequestQuotes } from "./request-quotes"
 import { auctionPastDeadline } from "./seller-query"
@@ -20,6 +22,7 @@ export type SellerInvoiceRow = {
   id: string
   documentId: string
   obligor: string
+  goods: string
   faceValue: number
   currency: string
   riskScore: number
@@ -27,19 +30,36 @@ export type SellerInvoiceRow = {
   dueDate: string
   soldPrice: number | null
   repaid: boolean
+  repaidOn: string | null
   unsold: boolean
   offer: number | null
   auctionStatus: string | null
   auctionDeadline: string | null
 }
 
-const SORTABLE: { key: SellerQuery["sort"]; label: string }[] = [
-  { key: "number", label: "Invoice" },
-  { key: "customer", label: "Customer" },
-  { key: "issued", label: "Issued" },
-  { key: "due", label: "Due" },
-  { key: "amount", label: "Amount" },
+const COLUMNS: { key: string; label: string; sort?: SellerQuery["sort"] }[] = [
+  { key: "number", label: "Invoice", sort: "number" },
+  { key: "customer", label: "Customer", sort: "customer" },
+  { key: "goods", label: "Goods" },
+  { key: "due", label: "Issued / Due", sort: "issued" },
+  { key: "duration", label: "Duration", sort: "duration" },
+  { key: "amount", label: "Value", sort: "amount" },
+  { key: "sell", label: "Sell price" },
 ]
+
+function isOverdue(today: string, dueDate: string) {
+  const days = daysUntilDue(today, dueDate)
+  return days !== null && days < 0
+}
+
+function quoteLabel(invoice: SellerInvoiceRow) {
+  if (auctionPastDeadline(invoice.auctionStatus, invoice.auctionDeadline)) return "Auction expired"
+  if (invoice.auctionStatus === "open" || invoice.auctionStatus === "accepting" || invoice.auctionStatus === "submitted") {
+    return "Auction"
+  }
+  if (invoice.auctionStatus === "setup_pending") return "Sign setup"
+  return "Request quotes"
+}
 
 export function SellerInvoices({
   invoices,
@@ -57,30 +77,36 @@ export function SellerInvoices({
   onChanged?: () => void
 }) {
   const [query, setQuery] = useState<SellerQuery>(blankSellerQuery)
+  const [overduePage, setOverduePage] = useState(1)
   const [draft, setDraft] = useState({ q: "", sale: "all" as SellerSale, offer: "any" as SellerOffer })
+  const today = useLocalDate()
   const filtersActive = sellerFiltersActive(query)
 
   if (invoices.length === 0) return <EmptyInvoices actions={actions} />
 
-  const selected = selectSellerInvoices(invoices, query)
-  const pageStart = selected.total === 0 ? 0 : (selected.page - 1) * SELLER_PAGE_SIZE + 1
-  const pageEnd = (selected.page - 1) * SELLER_PAGE_SIZE + selected.rows.length
+  const currentInvoices = invoices.filter((invoice) => !isOverdue(today, invoice.dueDate))
+  const overdueInvoices = invoices.filter((invoice) => isOverdue(today, invoice.dueDate))
+  const current = selectSellerInvoices(currentInvoices, query)
+  const overdue = selectSellerInvoices(overdueInvoices, { ...query, page: overduePage })
 
   function onSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const parsed = parseSellerQuery({ q: draft.q, sale: draft.sale, offer: draft.offer })
-    setQuery((current) => ({ ...current, q: parsed.q, sale: parsed.sale, offer: parsed.offer, page: 1 }))
+    setOverduePage(1)
+    setQuery((currentQuery) => ({ ...currentQuery, q: parsed.q, sale: parsed.sale, offer: parsed.offer, page: 1 }))
   }
 
   function clear() {
     setDraft({ q: "", sale: "all", offer: "any" })
+    setOverduePage(1)
     setQuery(blankSellerQuery)
   }
 
   function sortBy(key: SellerQuery["sort"]) {
-    setQuery((current) => {
-      const dir = current.sort === key && current.dir === "asc" ? "desc" : "asc"
-      return { ...current, sort: key, dir, page: 1 }
+    setOverduePage(1)
+    setQuery((currentQuery) => {
+      const dir = currentQuery.sort === key && currentQuery.dir === "asc" ? "desc" : "asc"
+      return { ...currentQuery, sort: key, dir, page: 1 }
     })
   }
 
@@ -89,7 +115,7 @@ export function SellerInvoices({
       {intro ? (
         <>
           <h2 className="text-lg font-semibold tracking-tight text-neutral-900">Invoices</h2>
-          <p className="mt-2 text-sm text-neutral-500">Invoices that are still due, plus any that are already sold.</p>
+          <p className="mt-2 text-sm text-neutral-500">Invoices that are not overdue, then invoices that are overdue.</p>
         </>
       ) : null}
       <div className={`${intro ? "mt-4" : ""} flex flex-wrap items-center gap-3`}>
@@ -136,65 +162,142 @@ export function SellerInvoices({
         </form>
         {actions ? <div className="ml-auto shrink-0">{actions}</div> : null}
       </div>
-      <div className="mt-8 overflow-x-auto rounded-lg border border-border bg-white">
-        <table className="w-full min-w-[880px] text-left text-sm">
+      <InvoiceTable
+        title="Not overdue"
+        empty={currentInvoices.length === 0 ? "No invoices are still due." : "No invoices match these filters."}
+        selected={current}
+        today={today}
+        rate={rate}
+        auctionHours={auctionHours}
+        query={query}
+        onChanged={onChanged}
+        onSort={sortBy}
+        onPage={(page) => setQuery((currentQuery) => ({ ...currentQuery, page }))}
+      />
+      <InvoiceTable
+        title="Overdue"
+        empty={overdueInvoices.length === 0 ? "No invoices are overdue." : "No invoices match these filters."}
+        selected={overdue}
+        today={today}
+        rate={rate}
+        auctionHours={auctionHours}
+        query={query}
+        onChanged={onChanged}
+        onSort={sortBy}
+        onPage={setOverduePage}
+      />
+    </div>
+  )
+}
+
+function InvoiceTable({
+  title,
+  empty,
+  selected,
+  today,
+  rate,
+  auctionHours,
+  query,
+  onChanged,
+  onSort,
+  onPage,
+}: {
+  title: string
+  empty: string
+  selected: ReturnType<typeof selectSellerInvoices<SellerInvoiceRow>>
+  today: string
+  rate: number | null
+  auctionHours: number
+  query: SellerQuery
+  onChanged?: () => void
+  onSort: (key: SellerQuery["sort"]) => void
+  onPage: (page: number) => void
+}) {
+  const pageStart = selected.total === 0 ? 0 : (selected.page - 1) * SELLER_PAGE_SIZE + 1
+  const pageEnd = (selected.page - 1) * SELLER_PAGE_SIZE + selected.rows.length
+  return (
+    <section className="mt-8">
+      <h3 className="text-sm font-semibold tracking-tight text-neutral-900">{title}</h3>
+      <div className="mt-3 overflow-x-auto rounded-lg border border-border bg-white">
+        <table className="w-max min-w-full text-left text-sm">
           <thead className="border-b border-border text-xs tracking-wide text-neutral-500 uppercase">
             <tr>
-              {SORTABLE.map((column) => {
-                const active = query.sort === column.key
+              {COLUMNS.map((column) => {
+                const sort = column.sort
+                const active = sort !== undefined && query.sort === sort
                 return (
                   <th
                     key={column.key}
-                    className="px-4 py-3 font-medium"
-                    aria-sort={active ? (query.dir === "asc" ? "ascending" : "descending") : "none"}
+                    className="px-3 py-3 font-medium whitespace-nowrap"
+                    aria-sort={sort ? (active ? (query.dir === "asc" ? "ascending" : "descending") : "none") : undefined}
                   >
-                    <button
-                      type="button"
-                      onClick={() => sortBy(column.key)}
-                      className={active ? "text-neutral-900" : "hover:text-neutral-800"}
-                    >
-                      {column.label}
-                      {active ? (query.dir === "asc" ? " ↑" : " ↓") : ""}
-                    </button>
+                    {sort ? (
+                      <button
+                        type="button"
+                        onClick={() => onSort(sort)}
+                        className={active ? "text-neutral-900" : "hover:text-neutral-800"}
+                      >
+                        {column.label}
+                        {active ? (query.dir === "asc" ? " ↑" : " ↓") : ""}
+                      </button>
+                    ) : (
+                      column.label
+                    )}
                   </th>
                 )
               })}
-              <th className="px-4 py-3 font-medium">Offered</th>
-              <th className="px-4 py-3 font-medium">Risk</th>
-              <th className="px-4 py-3 font-medium"></th>
+              <th className="px-3 py-3 font-medium whitespace-nowrap"></th>
             </tr>
           </thead>
           <tbody>
             {selected.rows.length === 0 ? (
               <tr>
                 <td colSpan={8} className="px-4 py-8 text-center text-neutral-500">
-                  No invoices match these filters.
+                  {empty}
                 </td>
               </tr>
             ) : (
               selected.rows.map((invoice) => {
                 const offered = invoice.unsold ? invoice.offer : invoice.soldPrice
+                const label = quoteLabel(invoice)
+                const canRequest =
+                  invoice.unsold && !invoice.repaid && !(isOverdue(today, invoice.dueDate) && label === "Request quotes")
                 return (
                   <tr key={invoice.id} className="border-b border-border last:border-0">
-                    <td className="px-4 py-3 font-medium text-neutral-900">{invoice.documentId}</td>
-                    <td className="px-4 py-3">{invoice.obligor}</td>
-                    <td className="px-4 py-3">{formatDateOnly(invoice.issued)}</td>
-                    <td className="px-4 py-3">{formatDateOnly(invoice.dueDate)}</td>
-                    <td className="px-4 py-3 tabular-nums">
+                    <td className="px-3 py-3 font-medium whitespace-nowrap text-neutral-900">{invoice.documentId}</td>
+                    <td className="max-w-40 truncate px-3 py-3" title={invoice.obligor}>
+                      {invoice.obligor}
+                    </td>
+                    <td className="max-w-36 truncate px-3 py-3" title={invoice.goods || undefined}>
+                      {invoice.goods || "—"}
+                    </td>
+                    <td className="px-3 py-3 align-top whitespace-nowrap">
+                      <div>Issued {formatDateOnly(invoice.issued)}</div>
+                      <div className="text-neutral-500">Due {formatDateOnly(invoice.dueDate)}</div>
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap tabular-nums">
+                      {formatInvoiceDuration({
+                        today,
+                        issued: invoice.issued,
+                        due: invoice.dueDate,
+                        repaid: invoice.repaid,
+                        repaidOn: invoice.repaidOn,
+                      })}
+                    </td>
+                    <td className="px-3 py-3 whitespace-nowrap tabular-nums">
                       <MoneyGroup rows={[{ amount: invoice.faceValue, currency: invoice.currency }]} rate={rate} compact />
                     </td>
-                    <td className="px-4 py-3 tabular-nums">
+                    <td className="px-3 py-3 whitespace-nowrap tabular-nums">
                       {offered === null ? (
                         "—"
                       ) : (
                         <MoneyGroup rows={[{ amount: offered, currency: invoice.currency }]} rate={rate} compact />
                       )}
                     </td>
-                    <td className="px-4 py-3 tabular-nums">{invoice.riskScore}</td>
-                    <td className="px-4 py-3">
+                    <td className="px-3 py-3 whitespace-nowrap">
                       {!invoice.unsold ? (
                         <span className="text-xs font-medium text-emerald-800">Sold</span>
-                      ) : !invoice.repaid ? (
+                      ) : canRequest ? (
                         <RequestQuotes
                           invoice={{
                             id: invoice.id,
@@ -208,17 +311,7 @@ export function SellerInvoices({
                           }}
                           hours={auctionHours}
                           onChanged={onChanged}
-                          label={
-                            auctionPastDeadline(invoice.auctionStatus, invoice.auctionDeadline)
-                              ? "Auction expired"
-                              : invoice.auctionStatus === "open" ||
-                                  invoice.auctionStatus === "accepting" ||
-                                  invoice.auctionStatus === "submitted"
-                                ? "Auction"
-                                : invoice.auctionStatus === "setup_pending"
-                                  ? "Sign setup"
-                                  : "Request quotes"
-                          }
+                          label={label}
                         />
                       ) : null}
                     </td>
@@ -235,22 +328,14 @@ export function SellerInvoices({
         </p>
         <div className="flex gap-3">
           {selected.page > 1 ? (
-            <button
-              type="button"
-              onClick={() => setQuery((current) => ({ ...current, page: selected.page - 1 }))}
-              className="font-medium text-neutral-900 underline"
-            >
+            <button type="button" onClick={() => onPage(selected.page - 1)} className="font-medium text-neutral-900 underline">
               Previous
             </button>
           ) : (
             <span className="text-neutral-400">Previous</span>
           )}
           {selected.page < selected.pageCount ? (
-            <button
-              type="button"
-              onClick={() => setQuery((current) => ({ ...current, page: selected.page + 1 }))}
-              className="font-medium text-neutral-900 underline"
-            >
+            <button type="button" onClick={() => onPage(selected.page + 1)} className="font-medium text-neutral-900 underline">
               Next
             </button>
           ) : (
@@ -258,7 +343,7 @@ export function SellerInvoices({
           )}
         </div>
       </div>
-    </div>
+    </section>
   )
 }
 

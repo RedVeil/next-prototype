@@ -6,16 +6,27 @@ import { createServiceClient } from "@/lib/supabase/service"
 import { loadBoughtInvoices, loadInvestorBuckets, loadInvestorHistory, loadInvestorStats } from "../portal/investor-data"
 import { loadCompanyProfile, loadMarket } from "../portal/market-data"
 import { parseMarketQuery, type MarketQuery } from "../portal/market-query"
+import { formatGoods } from "../portal/format"
 import type { SellerInvoiceRow } from "../portal/seller-invoices"
+import { requireAdmin, requireUser } from "../portal/guard"
 import { auctionPastDeadline } from "../portal/seller-query"
-import { walletSession, walletSessionByAddress } from "../portal/session"
+import { walletSessionByAddress } from "../portal/session"
 
 const OPEN_ROUND = new Set(["setup_pending", "open", "accepting", "submitted"])
 
 async function currentSession(address?: string) {
-  const session = address ? await walletSessionByAddress(address) : await walletSession()
-  if (!session?.organisationId) return null
-  return session
+  if (address) {
+    const admin = await requireAdmin()
+    if ("ok" in admin) {
+      const session = await walletSessionByAddress(address)
+      if (!session?.organisationId) throw new Error("That account could not be found.")
+      return session
+    }
+  }
+  const user = await requireUser()
+  if ("error" in user) throw new Error(user.error)
+  if (!address || address === user.session.address) return user.session
+  throw new Error("Enter the admin password.")
 }
 
 function num(value: unknown) {
@@ -27,6 +38,25 @@ function optionalNum(value: unknown) {
   if (value === null || value === undefined || value === "") return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
+}
+
+async function loadInvoiceGoods(supabase: ReturnType<typeof createServiceClient>, invoiceIds: string[]) {
+  const goods = new Map<string, string>()
+  if (invoiceIds.length === 0) return goods
+  const lineResult = await supabase
+    .from("organisation_invoice_lines")
+    .select("invoice_id, product, amount, unit")
+    .in("invoice_id", invoiceIds)
+  if (lineResult.error) throw new Error(lineResult.error.message)
+  const grouped = new Map<string, { product: string; unit: string; amount: number }[]>()
+  for (const row of lineResult.data ?? []) {
+    const invoiceId = row.invoice_id as string
+    const list = grouped.get(invoiceId) ?? []
+    list.push({ product: String(row.product ?? ""), unit: String(row.unit ?? ""), amount: num(row.amount) })
+    grouped.set(invoiceId, list)
+  }
+  for (const [invoiceId, lines] of grouped) goods.set(invoiceId, formatGoods(lines))
+  return goods
 }
 
 export async function loadAuctionsPanel(address?: string) {
@@ -98,7 +128,7 @@ export async function loadInvoicesPanel(address?: string) {
     supabase
       .from("organisation_invoices")
       .select(
-        "id, document_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, repaid",
+        "id, document_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, repaid, repaid_date",
       )
       .eq("seller_organisation_id", id),
     supabase.from("organisations").select("id, legal_name").order("legal_name"),
@@ -110,6 +140,10 @@ export async function loadInvoicesPanel(address?: string) {
   if (organisationsResult.error) throw new Error(organisationsResult.error.message)
   if (hoursResult.error) throw new Error(hoursResult.error.message)
   const names = new Map((organisationsResult.data ?? []).map((row) => [row.id as string, String(row.legal_name ?? "")]))
+  const goods = await loadInvoiceGoods(
+    supabase,
+    (invoicesResult.data ?? []).map((row) => row.id as string),
+  )
   const invoices: SellerInvoiceRow[] = (invoicesResult.data ?? []).map((row) => {
     const invoiceId = row.id as string
     const unsold = !row.buyer_organisation_id
@@ -118,6 +152,7 @@ export async function loadInvoicesPanel(address?: string) {
       id: invoiceId,
       documentId: String(row.document_id ?? ""),
       obligor: names.get(row.obligor_organisation_id as string) ?? "",
+      goods: goods.get(invoiceId) ?? "",
       faceValue: num(row.face_value),
       currency: String(row.currency ?? ""),
       riskScore: num(row.risk_score),
@@ -125,6 +160,7 @@ export async function loadInvoicesPanel(address?: string) {
       dueDate: String(row.due_date ?? "").slice(0, 10),
       soldPrice: optionalNum(row.sold_price),
       repaid: Boolean(row.repaid),
+      repaidOn: row.repaid_date ? String(row.repaid_date).slice(0, 10) : null,
       unsold,
       offer: null,
       auctionStatus: round?.status ?? null,
@@ -165,15 +201,8 @@ export async function loadMarketPanel(query: MarketQuery = parseMarketQuery({}),
   const session = await currentSession(address)
   if (!session) throw new Error("Sign in to continue.")
   if (!session.roles.includes("investor")) throw new Error("Sign in as an investor.")
-  const [data, invitations] = await Promise.all([loadMarket(query), loadInvestorInvitations(session.organisationId)])
-  return {
-    data,
-    invitations: {
-      ...invitations,
-      rows: invitations.rows.filter((row) => !auctionPastDeadline(row.roundStatus, row.deadline)),
-    },
-    query,
-  }
+  const data = await loadMarket(query)
+  return { data, query }
 }
 
 export async function loadCompanyPanel(companyId: string, address?: string) {

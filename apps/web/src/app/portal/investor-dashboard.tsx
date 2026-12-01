@@ -1,7 +1,8 @@
 "use client"
 
 import { type ReactNode } from "react"
-import { formatApr, formatJoined, formatWhen } from "./format"
+import { formatApr, formatDateOnly, formatInvoiceDuration, formatJoined, formatWhen } from "./format"
+import { useLocalDate } from "./local-date"
 import { MoneyGroup } from "./money-value"
 import type { DashboardBucket, DashboardHistoryItem, DashboardPosition, DashboardStats } from "./investor-data"
 
@@ -84,44 +85,77 @@ export function Buckets({
 
 export function Positions({ positions, rate }: { positions: DashboardPosition[] | undefined; rate: number | null }) {
   const rows = positions ?? []
+  const today = useLocalDate()
   if (rows.length === 0) return <p className="text-sm text-neutral-500">No owned invoices.</p>
   return (
     <div className="overflow-x-auto rounded-lg border border-border bg-white">
-      <table className="w-full min-w-[720px] text-left text-sm">
+      <table className="w-max min-w-full text-left text-sm">
         <thead className="border-b border-border text-xs tracking-wide text-neutral-500 uppercase">
           <tr>
-            <th className="px-4 py-3 font-medium">Buyer</th>
-            <th className="px-4 py-3 font-medium">Bucket</th>
-            <th className="px-4 py-3 font-medium">Face</th>
-            <th className="px-4 py-3 font-medium">Sold</th>
-            <th className="px-4 py-3 font-medium">Due</th>
-            <th className="px-4 py-3 font-medium">Status</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Invoice</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Customer</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Goods</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Issued / Due</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Duration</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Value</th>
+            <th className="px-3 py-3 font-medium whitespace-nowrap">Sell price</th>
+            <th className="w-72 px-3 py-3 font-medium whitespace-nowrap">Buckets</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((position) => (
             <tr key={position.id} className="border-b border-border last:border-0">
-              <td className="px-4 py-3 font-medium">{position.buyerName}</td>
-              <td className="px-4 py-3">{position.bucketName}</td>
-              <td className="px-4 py-3 tabular-nums">
+              <td className="px-3 py-3 font-medium whitespace-nowrap text-neutral-900">{position.documentId || "—"}</td>
+              <td className="max-w-40 truncate px-3 py-3" title={position.customer}>
+                {position.customer}
+              </td>
+              <td className="max-w-36 truncate px-3 py-3" title={position.goods || undefined}>
+                {position.goods || "—"}
+              </td>
+              <td className="px-3 py-3 align-top whitespace-nowrap">
+                <div>Issued {formatDateOnly(position.issued)}</div>
+                <div className="text-neutral-500">Due {formatDateOnly(position.dueDate)}</div>
+              </td>
+              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
+                {formatInvoiceDuration({
+                  today,
+                  issued: position.issued,
+                  due: position.dueDate,
+                  repaid: position.status === "repaid",
+                  repaidOn: position.repaidOn,
+                })}
+              </td>
+              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
                 <MoneyGroup rows={[{ amount: position.faceValue, currency: position.currency }]} rate={rate} compact />
               </td>
-              <td className="px-4 py-3 tabular-nums">
+              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
                 {position.soldPrice === null ? (
                   "—"
                 ) : (
                   <MoneyGroup rows={[{ amount: position.soldPrice, currency: position.currency }]} rate={rate} compact />
                 )}
               </td>
-              <td className="px-4 py-3">{formatWhen(position.dueDate)}</td>
-              <td className="px-4 py-3">
-                <StatusBadge tone={statusTone(position.status)}>{position.status}</StatusBadge>
+              <td className="w-72 px-3 py-3 align-top">
+                <BucketNames names={position.buckets} />
               </td>
             </tr>
           ))}
         </tbody>
       </table>
     </div>
+  )
+}
+
+function BucketNames({ names }: { names: string[] }) {
+  if (names.length === 0) return <>—</>
+  return (
+    <ul className="max-w-72">
+      {names.map((name, index) => (
+        <li key={`${name}-${index}`} className="truncate" title={name}>
+          {name}
+        </li>
+      ))}
+    </ul>
   )
 }
 

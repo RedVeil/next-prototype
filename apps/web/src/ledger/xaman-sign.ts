@@ -1,4 +1,5 @@
 import type { SubmittableTransaction } from "xrpl"
+import type { WalletSignPayload } from "@/auction/verify"
 import { openXamanSignWindow } from "@/app/portal/xaman-window"
 
 export type WalletSignature = {
@@ -14,6 +15,19 @@ function withoutSignerFields<T extends object>(transaction: T): T {
   delete (copy as { SigningPubKey?: unknown }).SigningPubKey
   delete (copy as { Signers?: unknown }).Signers
   return copy
+}
+
+export function walletSignPayload(signed: WalletSignature): WalletSignPayload {
+  return {
+    hash: signed.hash,
+    tx_blob: signed.tx_blob,
+    signature: signed.signature,
+    signerAddress: signed.signerAddress,
+    tx_json:
+      signed.tx_json && typeof signed.tx_json === "object" && !Array.isArray(signed.tx_json)
+        ? (signed.tx_json as Record<string, unknown>)
+        : undefined,
+  }
 }
 
 export function signAccount<TSigned>(

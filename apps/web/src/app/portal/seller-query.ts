@@ -2,7 +2,7 @@ export const SELLER_PAGE_SIZE = 50
 
 export type SellerSale = "all" | "unsold" | "sold"
 export type SellerOffer = "any" | "open" | "accepted" | "none"
-export type SellerSort = "number" | "customer" | "issued" | "due" | "amount"
+export type SellerSort = "number" | "customer" | "issued" | "duration" | "amount"
 export type SellerDir = "asc" | "desc"
 
 export type SellerQuery = {
@@ -28,8 +28,8 @@ export function parseSellerQuery(query: Record<string, string | string[] | undef
     q: one(query.q).trim(),
     sale: sale === "unsold" || sale === "sold" ? sale : "all",
     offer: offer === "open" || offer === "accepted" || offer === "none" ? offer : "any",
-    sort: sort === "number" || sort === "customer" || sort === "issued" || sort === "amount" ? sort : "due",
-    dir: dir === "desc" ? "desc" : "asc",
+    sort: sort === "number" || sort === "customer" || sort === "amount" || sort === "duration" ? sort : "issued",
+    dir: dir === "asc" ? "asc" : "desc",
     page: Number.isInteger(page) && page > 0 ? page : 1,
   }
 }
@@ -38,8 +38,8 @@ export const blankSellerQuery: SellerQuery = {
   q: "",
   sale: "all",
   offer: "any",
-  sort: "due",
-  dir: "asc",
+  sort: "issued",
+  dir: "desc",
   page: 1,
 }
 
@@ -61,14 +61,15 @@ export type SellerFilterRow = {
 }
 
 export function sellerFiltersActive(query: SellerQuery) {
-  return query.q !== "" || query.sale !== "all" || query.offer !== "any" || query.sort !== "due" || query.dir !== "asc"
+  return query.q !== "" || query.sale !== "all" || query.offer !== "any" || query.sort !== "issued" || query.dir !== "desc"
 }
 
 function sortValue(invoice: SellerFilterRow, field: SellerQuery["sort"]) {
   if (field === "number") return invoice.documentId
   if (field === "customer") return invoice.obligor
-  if (field === "issued") return invoice.issued
   if (field === "amount") return invoice.faceValue
+  if (field === "issued") return invoice.issued
+  // Day count follows the due date, so Duration uses that order.
   return invoice.dueDate
 }
 

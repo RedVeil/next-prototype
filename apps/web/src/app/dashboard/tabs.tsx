@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useRef, useState } from "react"
+import { daysUntilDue } from "@/app/match/match"
 import { InvestorBidDialog } from "../portal/bid-dialog"
 import { BucketForm, Dialog } from "../portal/bucket-form"
 import { deletePortalBucket, setPortalBucketStatus } from "../portal/dashboard-actions"
@@ -8,6 +9,7 @@ import type { DashboardBucket, DashboardPosition, InvestorBuckets } from "../por
 import { Buckets, History, Positions, Stats } from "../portal/investor-dashboard"
 import { SellerQuoteDialog } from "../portal/request-quotes"
 import { AddInvoiceButton } from "../portal/seller-controls"
+import { useLocalDate } from "../portal/local-date"
 import { SellerInvoices } from "../portal/seller-invoices"
 import { MarketTab } from "./market-tab"
 import {
@@ -156,6 +158,11 @@ export function DashboardTabs({
   )
 }
 
+function isOverdue(today: string, dueDate: string) {
+  const days = daysUntilDue(today, dueDate)
+  return days !== null && days < 0
+}
+
 function PortfolioSections({
   outstanding,
   repaid,
@@ -165,9 +172,15 @@ function PortfolioSections({
   repaid: DashboardPosition[] | undefined
   rate: number | null
 }) {
+  const today = useLocalDate()
+  const open = outstanding ?? []
+  const current = open.filter((row) => !isOverdue(today, row.dueDate))
+  const overdue = open.filter((row) => isOverdue(today, row.dueDate))
   return (
     <div className="flex flex-col gap-6">
-      <PortfolioSection title="Outstanding" positions={outstanding} rate={rate} />
+      <PortfolioSection title="Outstanding" positions={current} rate={rate} />
+      <div className="border-t border-border" />
+      <PortfolioSection title="Overdue" positions={overdue} rate={rate} />
       <div className="border-t border-border" />
       <PortfolioSection title="Repaid" positions={repaid} rate={rate} />
     </div>

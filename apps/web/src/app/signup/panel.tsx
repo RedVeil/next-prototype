@@ -1,9 +1,11 @@
 "use client"
 
-import { useWallet, useWalletModal } from "@xrpl-commons/xrpl-connect-react"
+import { useSigner, useWallet, useWalletModal } from "@xrpl-commons/xrpl-connect-react"
+import { isWalletError, WalletErrorCode } from "xrpl-connect"
 import { useState } from "react"
 import Link from "next/link"
-import { signupWithWallet } from "../portal/actions"
+import { signAccount, walletSignPayload } from "@/ledger/xaman-sign"
+import { beginSignIn, signupWithWallet } from "../portal/actions"
 import { clearWalletSignedOut } from "../sandbox/wallet-provider"
 
 function isRedirect(error: unknown) {
@@ -19,6 +21,7 @@ function isRedirect(error: unknown) {
 export function SignupPanel() {
   const { account } = useWallet()
   const { open, ready } = useWalletModal()
+  const { sign } = useSigner()
   const [error, setError] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const address = account?.address ?? ""
@@ -32,12 +35,21 @@ export function SignupPanel() {
     setPending(true)
     setError(null)
     try {
-      const result = await signupWithWallet(address)
+      const started = await beginSignIn(address)
+      if ("error" in started) {
+        setError(started.error)
+        return
+      }
+      const signed = walletSignPayload(await signAccount(sign, started.transaction))
+      const result = await signupWithWallet(address, signed)
       if (result?.error) setError(result.error)
     } catch (caught) {
-      if (!isRedirect(caught)) {
-        setError(caught instanceof Error ? caught.message : "The account could not be created.")
+      if (isRedirect(caught)) return
+      if (isWalletError(caught) && caught.code === WalletErrorCode.SIGN_REJECTED) {
+        setError("The wallet rejected the transaction.")
+        return
       }
+      setError(caught instanceof Error ? caught.message : "The account could not be created.")
     } finally {
       setPending(false)
     }

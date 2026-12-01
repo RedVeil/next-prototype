@@ -1,5 +1,3 @@
-"use server"
-
 import { invoiceScore } from "@/app/risk/score"
 import { createServiceClient } from "@/lib/supabase/service"
 
