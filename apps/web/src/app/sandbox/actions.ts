@@ -641,14 +641,14 @@ function readBucket(formData: FormData) {
     : null
   const featureChoices = readFeatureChoices(formData)
 
-  if (!organisationId || !name) return { error: "Choose an investor and name the bucket." }
+  if (!organisationId || !name) return { error: "Choose an investor and name the mandate." }
   if (status !== "active" && status !== "paused") return { error: "Status must be active or paused." }
   if (!Number.isInteger(riskLow) || !Number.isInteger(riskHigh) || riskLow < 0 || riskHigh > 10000) {
     return { error: "Risk bounds are whole numbers from 0 to 10000." }
   }
   if (riskLow > riskHigh) return { error: "Risk low cannot be above risk high." }
   if (!Number.isFinite(faceMin) || !Number.isFinite(faceMax) || faceMin < 0 || faceMin > faceMax) {
-    return { error: "Face minimum must be zero or greater and no higher than the maximum." }
+    return { error: "Face value minimum must be zero or greater and no higher than the maximum." }
   }
   if (tenorMin !== null && (Number.isNaN(tenorMin) || tenorMin < 0)) {
     return { error: "Tenor minimum is a whole number of days, or blank." }
@@ -755,7 +755,7 @@ async function saveBucketFeatures(
   const modeColumn = !probe.error
   if (!modeColumn && !probe.error?.message.toLowerCase().includes("mode")) return probe.error?.message ?? "Could not read toggles."
   if (!modeColumn && choices.some((choice) => choice.mode === "no")) {
-    return "Has not could not be saved. Apply the bucket feature mode migration."
+    return "Has not could not be saved. Apply the mandate feature mode migration."
   }
   const { error: deleteError } = await supabase
     .from("organisation_bucket_features")
@@ -792,7 +792,7 @@ export async function createBucket(
   const featureError = await saveBucketFeatures(supabase, bucket.id as string, read.input.featureChoices)
   if (featureError) return { error: featureError }
 
-  return { message: `Saved bucket ${read.input.name}.` }
+  return { message: `Saved mandate ${read.input.name}.` }
 }
 
 export async function updateBucket(
@@ -800,7 +800,7 @@ export async function updateBucket(
   formData: FormData,
 ): Promise<ActionState> {
   const id = text(formData, "id")
-  if (!id) return { error: "Choose a bucket to edit." }
+  if (!id) return { error: "Choose a mandate to edit." }
   const read = readBucket(formData)
   if ("error" in read) return read
 
@@ -814,5 +814,5 @@ export async function updateBucket(
   const featureError = await saveBucketFeatures(supabase, id, read.input.featureChoices)
   if (featureError) return { error: featureError }
 
-  return { message: `Saved bucket ${read.input.name}.` }
+  return { message: `Saved mandate ${read.input.name}.` }
 }

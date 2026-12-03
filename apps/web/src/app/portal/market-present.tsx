@@ -1,8 +1,10 @@
-import type { ReactNode } from "react"
+"use client"
+
+import { Card } from "@/app/ui/card"
+import { Stat } from "@/app/ui/stat"
 import { formatAmount, formatApr, formatDateOnly } from "./format"
-import type { CompanyInvoiceRow, CompanyRole } from "./market-data"
 import { MoneyGroup } from "./money-value"
-import { type CapacityLevel, type InvoiceStats, type RiskBar, type SoldDay } from "./market-stats"
+import { type AmountBin, type CapacityLevel, type InvoiceStats, type MonthAmount, type RiskBar, type RiskBin, type SoldDay } from "./market-stats"
 
 export function joinList(values: string[]) {
   const cleaned = values.map((value) => value.trim()).filter(Boolean)
@@ -40,37 +42,34 @@ export function formatUsd(value: number | null) {
   return `${formatAmount(value)} USD`
 }
 
-function Stat({ label, value }: { label: string; value: ReactNode }) {
-  return (
-    <section className="rounded-lg border border-border bg-white p-5">
-      <p className="text-xs font-medium tracking-wide text-neutral-500 uppercase">{label}</p>
-      <div className="mt-2 text-2xl font-semibold tracking-tight tabular-nums">{value}</div>
-    </section>
-  )
-}
-
 export function CapacityChart({
   levels,
+  cleared = [],
   label,
   mark,
 }: {
   levels: CapacityLevel[]
+  cleared?: CapacityLevel[]
   label: string
   mark?: number | null
 }) {
+  const aprs = [...new Set([...levels.map((level) => level.apr), ...cleared.map((level) => level.apr)])].sort((left, right) => left - right)
   const total = levels[levels.length - 1]?.cumulative ?? 0
   const invoiceSum = mark !== null && mark !== undefined && Number.isFinite(mark) && mark > 0 ? mark : null
-  if (levels.length === 0 || total <= 0) return null
+  const clearedMax = cleared.reduce((peak, level) => Math.max(peak, level.amount), 0)
+  if (aprs.length === 0 || (total <= 0 && clearedMax <= 0)) return null
+  const capacity = new Map(levels.map((level) => [level.apr, level]))
+  const sold = new Map(cleared.map((level) => [level.apr, level.amount]))
   const width = 640
   const height = 220
   const pad = { l: 76, r: 16, t: 16, b: 36 }
   const plotW = width - pad.l - pad.r
   const plotH = height - pad.t - pad.b
-  const ceiling = Math.max(total, invoiceSum ?? 0)
-  const slot = plotW / levels.length
+  const ceiling = Math.max(total, clearedMax, invoiceSum ?? 0, 1)
+  const slot = plotW / aprs.length
   const barW = Math.min(48, Math.max(8, slot * 0.62))
   const ticks = [ceiling, ceiling / 2, 0]
-  const labelEvery = Math.max(1, Math.ceil(levels.length / 10))
+  const labelEvery = Math.max(1, Math.ceil(aprs.length / 10))
 
   function yAt(value: number) {
     return pad.t + ((ceiling - value) / ceiling) * plotH
@@ -81,20 +80,35 @@ export function CapacityChart({
   }
 
   const base = pad.t + plotH
+  const clearedLine = aprs.flatMap((apr, index) => {
+    const amount = sold.get(apr)
+    if (amount === undefined) return []
+    return [`${barX(index) + barW / 2},${yAt(amount)}`]
+  })
 
   return (
-    <div className="mt-4 rounded-lg border border-border bg-white p-5">
+    <Card padding="md" className="mt-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-xs font-medium tracking-wide text-neutral-500 uppercase">{label}</p>
-        <p className="flex items-center gap-3 text-xs text-neutral-500">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-sm bg-neutral-900" />
-            At this APR
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="inline-block size-2.5 rounded-sm bg-neutral-300" />
-            Lower APRs
-          </span>
+        <p className="flex flex-wrap items-center gap-3 text-xs text-neutral-500">
+          {total > 0 ? (
+            <>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block size-2.5 rounded-sm bg-neutral-900" />
+                At this APR
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-block size-2.5 rounded-sm bg-neutral-300" />
+                Lower APRs
+              </span>
+            </>
+          ) : null}
+          {clearedMax > 0 ? (
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block h-0.5 w-3.5 bg-teal-700" />
+              Cleared at this APR
+            </span>
+          ) : null}
           {invoiceSum !== null ? (
             <span className="inline-flex items-center gap-1.5">
               <span className="inline-block h-0.5 w-3.5 bg-red-700" />
@@ -112,28 +126,44 @@ export function CapacityChart({
             </text>
           </g>
         ))}
-        {levels.map((level, index) => {
+        {aprs.map((apr, index) => {
+          const level = capacity.get(apr)
           const x = barX(index)
-          const top = yAt(level.cumulative)
-          const split = yAt(level.cumulative - level.amount)
-          const priorH = Math.max(base - split, 0)
-          const sizeH = Math.max(split - top, 1)
-          const showLabel = index % labelEvery === 0 || index === levels.length - 1
+          const showLabel = index % labelEvery === 0 || index === aprs.length - 1
+          const clearedAmount = sold.get(apr)
           return (
-            <g key={level.apr}>
-              <title>
-                {`${formatApr(level.apr)} · ${formatUsd(level.amount)} at this APR · ${formatUsd(level.cumulative)} total`}
-              </title>
-              {priorH > 0 ? <rect x={x} y={split} width={barW} height={priorH} fill="#d6d3d1" /> : null}
-              <rect x={x} y={top} width={barW} height={sizeH} rx={priorH > 0 ? 0 : 2} fill="#171717" />
+            <g key={apr}>
+              {level ? (
+                <>
+                  <title>
+                    {`${formatApr(level.apr)} · ${formatUsd(level.amount)} at this APR · ${formatUsd(level.cumulative)} total${clearedAmount === undefined ? "" : ` · ${formatUsd(clearedAmount)} cleared`}`}
+                  </title>
+                  {level.cumulative - level.amount > 0 ? (
+                    <rect x={x} y={yAt(level.cumulative - level.amount)} width={barW} height={Math.max(base - yAt(level.cumulative - level.amount), 0)} fill="#d6d3d1" />
+                  ) : null}
+                  <rect x={x} y={yAt(level.cumulative)} width={barW} height={Math.max(yAt(level.cumulative - level.amount) - yAt(level.cumulative), 1)} rx={level.cumulative - level.amount > 0 ? 0 : 2} fill="#171717" />
+                </>
+              ) : clearedAmount !== undefined ? (
+                <title>{`${formatApr(apr)} · ${formatUsd(clearedAmount)} cleared`}</title>
+              ) : null}
               {showLabel ? (
                 <text x={x + barW / 2} y={height - 10} textAnchor="middle" fill="#737373" fontSize="11">
-                  {formatApr(level.apr)}
+                  {formatApr(apr)}
                 </text>
               ) : null}
             </g>
           )
         })}
+        {clearedLine.length > 0 ? (
+          <g>
+            {clearedLine.length > 1 ? <polyline points={clearedLine.join(" ")} fill="none" stroke="#0f766e" strokeWidth="2" /> : null}
+            {aprs.map((apr, index) => {
+              const amount = sold.get(apr)
+              if (amount === undefined) return null
+              return <circle key={apr} cx={barX(index) + barW / 2} cy={yAt(amount)} r="3" fill="#0f766e" />
+            })}
+          </g>
+        ) : null}
         {invoiceSum !== null ? (
           <g>
             <title>{`Eligible invoices · ${formatUsd(invoiceSum)}`}</title>
@@ -158,7 +188,7 @@ export function CapacityChart({
           </g>
         ) : null}
       </svg>
-    </div>
+    </Card>
   )
 }
 
@@ -166,10 +196,12 @@ function AmountBars({
   points,
   label,
   eachTick,
+  onPick,
 }: {
   points: { id: string; amount: number; tick: string }[]
   label: string
   eachTick: boolean
+  onPick?: (id: string) => void
 }) {
   if (points.length === 0) return null
   const width = 640
@@ -193,7 +225,7 @@ function AmountBars({
   }
 
   return (
-    <div className="mt-4 rounded-lg border border-border bg-white p-5">
+    <Card padding="md" className="mt-4">
       <p className="text-xs font-medium tracking-wide text-neutral-500 uppercase">{label}</p>
       <svg viewBox={`0 0 ${width} ${height}`} className="mt-3 h-52 w-full" role="img" aria-label={label}>
         {ticks.map((tick) => (
@@ -211,7 +243,16 @@ function AmountBars({
           return (
             <g key={point.id}>
               <title>{`${point.tick} · ${formatUsd(point.amount)}`}</title>
-              <rect x={x} y={y} width={barW} height={Math.max(pad.t + plotH - y, 1)} rx="2" fill="#171717" />
+              <rect
+                x={x}
+                y={y}
+                width={barW}
+                height={Math.max(pad.t + plotH - y, 1)}
+                rx="2"
+                fill="#171717"
+                className={onPick ? "cursor-pointer" : undefined}
+                onClick={onPick ? () => onPick(point.id) : undefined}
+              />
               {showTick ? (
                 <text x={x + barW / 2} y={height - 10} textAnchor="middle" fill="#737373" fontSize="11">
                   {point.tick}
@@ -235,7 +276,7 @@ function AmountBars({
           </>
         )}
       </svg>
-    </div>
+    </Card>
   )
 }
 
@@ -252,9 +293,61 @@ export function AmountByDayChart({ points, label }: { points: SoldDay[]; label: 
 export function FaceByRiskChart({ points }: { points: RiskBar[] }) {
   return (
     <AmountBars
-      label="Face by risk"
+      label="Face value by risk"
       eachTick
       points={points.map((point) => ({ id: String(point.score), amount: point.amount, tick: formatScore(point.score) }))}
+    />
+  )
+}
+
+function formatMonth(month: string) {
+  const match = /^(\d{4})-(\d{2})$/.exec(month)
+  if (!match) return month
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 1))
+  return new Intl.DateTimeFormat("en-US", { month: "short", year: "2-digit", timeZone: "UTC" }).format(date)
+}
+
+export function MonthAmountChart({ points, label }: { points: MonthAmount[]; label: string }) {
+  if (points.length === 0) return null
+  return (
+    <AmountBars
+      label={label}
+      eachTick={points.length <= 12}
+      points={points.map((point) => ({ id: point.month, amount: point.amount, tick: formatMonth(point.month) }))}
+    />
+  )
+}
+
+export function RiskBinChart({ bins, onPick }: { bins: RiskBin[]; onPick: (low: number, high: number) => void }) {
+  return (
+    <AmountBars
+      label="Face value by risk"
+      eachTick
+      onPick={(id) => {
+        const [low, high] = id.split(":").map(Number)
+        if (Number.isInteger(low) && Number.isInteger(high)) onPick(low, high)
+      }}
+      points={bins.map((bin) => ({ id: `${bin.low}:${bin.high}`, amount: bin.amount, tick: formatScore(bin.low) }))}
+    />
+  )
+}
+
+export function AmountBinChart({
+  bins,
+  label,
+  tick,
+}: {
+  bins: AmountBin[]
+  label: string
+  tick: (value: number) => string
+}) {
+  const usable = bins.filter((bin) => bin.amount > 0)
+  if (usable.length === 0) return null
+  return (
+    <AmountBars
+      label={label}
+      eachTick
+      points={usable.map((bin, index) => ({ id: String(index), amount: bin.amount, tick: tick(bin.start) }))}
     />
   )
 }
@@ -263,81 +356,13 @@ export function InvoiceStatsGrid({ stats }: { stats: InvoiceStats }) {
   return (
     <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
       <Stat label="Invoices" value={new Intl.NumberFormat("en-US").format(stats.count)} />
-      <Stat label="Total face" value={<FaceValue stats={stats} pick="sum" />} />
-      <Stat label="Average face" value={<FaceValue stats={stats} pick="average" />} />
-      <Stat label="Median face" value={<FaceValue stats={stats} pick="median" />} />
+      <Stat label="Total face value" value={<FaceValue stats={stats} pick="sum" />} />
+      <Stat label="Average face value" value={<FaceValue stats={stats} pick="average" />} />
+      <Stat label="Median face value" value={<FaceValue stats={stats} pick="median" />} />
       <Stat label="Average tenor" value={formatDays(stats.averageTenor)} />
       <Stat label="Median tenor" value={formatDays(stats.medianTenor)} />
       <Stat label="Average risk" value={formatScore(stats.averageRisk)} />
       <Stat label="Median risk" value={formatScore(stats.medianRisk)} />
-    </div>
-  )
-}
-
-export function InvoiceTable({ invoices, rate }: { invoices: CompanyInvoiceRow[]; rate: number | null }) {
-  if (invoices.length === 0) {
-    return <p className="mt-4 text-sm text-neutral-600">No invoices in this role.</p>
-  }
-  return (
-    <div className="mt-4 overflow-x-auto rounded-lg border border-border bg-white">
-      <table className="w-full min-w-[760px] text-left text-sm">
-        <thead className="border-b border-border text-xs tracking-wide text-neutral-500 uppercase">
-          <tr>
-            <th className="px-4 py-3 font-medium">Invoice</th>
-            <th className="px-4 py-3 font-medium">Counterparty</th>
-            <th className="px-4 py-3 font-medium">Face</th>
-            <th className="px-4 py-3 font-medium">Risk</th>
-            <th className="px-4 py-3 font-medium">Tenor</th>
-            <th className="px-4 py-3 font-medium">Due</th>
-            <th className="px-4 py-3 font-medium">Status</th>
-          </tr>
-        </thead>
-        <tbody>
-          {invoices.map((invoice) => (
-            <tr key={invoice.id} className="border-b border-border last:border-0">
-              <td className="px-4 py-3 font-medium text-neutral-900">{invoice.documentId}</td>
-              <td className="px-4 py-3">{invoice.counterparty}</td>
-              <td className="px-4 py-3 tabular-nums">
-                <MoneyGroup rows={[{ amount: invoice.faceValue, currency: invoice.currency }]} rate={rate} compact />
-              </td>
-              <td className="px-4 py-3 tabular-nums">{invoice.riskScore}</td>
-              <td className="px-4 py-3 tabular-nums">{formatDays(invoice.tenorDays)}</td>
-              <td className="px-4 py-3">{formatDateOnly(invoice.dueDate)}</td>
-              <td className="px-4 py-3">{invoice.repaid ? "Repaid" : "Open"}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  )
-}
-
-export function ProductTable({ products }: { products: CompanyRole["products"] }) {
-  if (products.length === 0) {
-    return <p className="mt-4 text-sm text-neutral-600">No product lines on these invoices.</p>
-  }
-  return (
-    <div className="mt-4 overflow-x-auto rounded-lg border border-border bg-white">
-      <table className="w-full min-w-[480px] text-left text-sm">
-        <thead className="border-b border-border text-xs tracking-wide text-neutral-500 uppercase">
-          <tr>
-            <th className="px-4 py-3 font-medium">Product</th>
-            <th className="px-4 py-3 font-medium">Unit</th>
-            <th className="px-4 py-3 font-medium">Lines</th>
-            <th className="px-4 py-3 font-medium">Amount</th>
-          </tr>
-        </thead>
-        <tbody>
-          {products.map((product) => (
-            <tr key={`${product.product}-${product.unit}`} className="border-b border-border last:border-0">
-              <td className="px-4 py-3 font-medium text-neutral-900">{product.product}</td>
-              <td className="px-4 py-3">{product.unit}</td>
-              <td className="px-4 py-3 tabular-nums">{product.count}</td>
-              <td className="px-4 py-3 tabular-nums">{formatAmount(product.amount)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   )
 }

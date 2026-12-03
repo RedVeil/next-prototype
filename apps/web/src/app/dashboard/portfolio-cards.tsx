@@ -1,15 +1,17 @@
 import type { ReactNode } from "react"
 import { roundMoney } from "@/app/sandbox/settle"
+import { Card } from "@/app/ui/card"
 import { AddInvoiceButton } from "../portal/seller-controls"
 import { formatAmount } from "../portal/format"
+import { chartPalette } from "../chart-palette"
 import type { MultisigXrp, PortfolioParts } from "./portfolio"
 
 const segments = [
-  { key: "availableCash", name: "Available cash", color: "bg-blue-400" },
-  { key: "reservedCash", name: "Reserved cash", color: "bg-amber-300" },
-  { key: "boughtInvoices", name: "Bought invoices", color: "bg-green-600" },
-  { key: "reservedInvoices", name: "Reserved invoices", color: "bg-violet-400" },
-  { key: "availableInvoices", name: "Available invoices", color: "bg-stone-400" },
+  { key: "availableCash", name: "Available cash", color: chartPalette.blue },
+  { key: "reservedCash", name: "Reserved cash", color: chartPalette.amber },
+  { key: "boughtInvoices", name: "Bought invoices", color: chartPalette.green },
+  { key: "reservedInvoices", name: "Reserved invoices", color: chartPalette.violet },
+  { key: "availableInvoices", name: "Available invoices", color: chartPalette.stone },
 ] as const
 
 function money(amount: number) {
@@ -53,7 +55,7 @@ function xrpLines(xrp: MultisigXrp) {
 function PortfolioCard({ parts, xrp }: { parts: PortfolioParts; xrp: MultisigXrp }) {
   const { total, shown } = shares(parts)
   return (
-    <section className="flex h-full flex-col rounded-2xl border border-border bg-surface p-6 lg:col-span-2">
+    <Card variant="surface" padding="lg" as="section" className="flex h-full flex-col lg:col-span-2">
       <p className="text-sm text-muted">Portfolio</p>
       <div className="mt-2 flex items-start justify-between gap-4">
         <div>
@@ -66,7 +68,7 @@ function PortfolioCard({ parts, xrp }: { parts: PortfolioParts; xrp: MultisigXrp
       </div>
       {shown.length === 0 ? (
         <div className="mt-auto pt-6">
-          <div className="h-8 rounded-full bg-stone-200" />
+          <div className="h-8 rounded bg-stone-200" />
         </div>
       ) : (
         <div className="mt-auto pt-6">
@@ -82,14 +84,14 @@ function PortfolioCard({ parts, xrp }: { parts: PortfolioParts; xrp: MultisigXrp
             {shown.map((part) => (
               <div
                 key={part.key}
-                style={{ width: `${(part.amount / total) * 100}%` }}
-                className={`rounded-full ${part.color}`}
+                style={{ width: `${(part.amount / total) * 100}%`, backgroundColor: part.color }}
+                className="rounded"
               />
             ))}
           </div>
         </div>
       )}
-    </section>
+    </Card>
   )
 }
 
@@ -105,7 +107,7 @@ function Breakdown({
   children?: ReactNode
 }) {
   return (
-    <section className="flex h-full flex-col rounded-2xl border border-border bg-surface p-6">
+    <Card variant="surface" padding="lg" as="section" className="flex h-full flex-col">
       <p className="text-sm text-muted">{title}</p>
       <p className="mt-2 text-2xl font-semibold tracking-tight">{money(total)}</p>
       <div className="mt-4 grid gap-2">
@@ -117,7 +119,7 @@ function Breakdown({
         ))}
       </div>
       {children}
-    </section>
+    </Card>
   )
 }
 
@@ -156,7 +158,7 @@ export function PortfolioRow({
       >
         {seller ? (
           <div className="mt-4">
-            <AddInvoiceButton label="Upload Invoice" organisations={organisations} fullWidth />
+            <AddInvoiceButton label="Upload Invoice" organisations={organisations} fullWidth variant="secondary" />
           </div>
         ) : null}
       </Breakdown>

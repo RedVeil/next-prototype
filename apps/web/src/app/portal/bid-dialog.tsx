@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react"
 import { loadInvestorQuote } from "./auction-actions"
 import { BidSigner } from "./auction-sign"
-import { Dialog } from "./bucket-form"
+import { Dialog } from "@/app/ui/dialog"
 import { formatAmount } from "./format"
 
 type Bid = Extract<Awaited<ReturnType<typeof loadInvestorQuote>>, { bid: unknown }>["bid"]
@@ -59,7 +59,7 @@ export function InvestorBidDialog({
         <>
           <dl className="grid gap-3 text-sm">
             <div className="flex justify-between gap-4">
-              <dt className="text-neutral-500">Face</dt>
+              <dt className="text-neutral-500">Face value</dt>
               <dd className="tabular-nums">
                 {formatAmount(row.face)} {row.currency}
               </dd>
@@ -97,6 +97,7 @@ export function InvestorBidDialog({
                 setLoading(false)
               })
             }}
+            onInteract={onClose}
           />
         </>
       ) : null}

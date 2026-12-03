@@ -1,10 +1,24 @@
 "use client"
 
-import { type ReactNode } from "react"
-import { formatApr, formatDateOnly, formatInvoiceDuration, formatJoined, formatWhen } from "./format"
+import { useState } from "react"
+import { daysUntilDue } from "@/app/match/match"
+import { Badge } from "@/app/ui/badge"
+import { Button } from "@/app/ui/button"
+import { Card } from "@/app/ui/card"
+import { Fact } from "@/app/ui/fact"
+import { Chevron } from "@/app/ui/icons"
+import { Stat } from "@/app/ui/stat"
+import { formatAmount, formatApr, formatJoined, formatWhen } from "./format"
+import { InvoiceFacts, InvoiceRecordTable, type InvoiceRecord, type InvoiceSortKey } from "./invoice-record"
 import { useLocalDate } from "./local-date"
 import { MoneyGroup } from "./money-value"
-import type { DashboardBucket, DashboardHistoryItem, DashboardPosition, DashboardStats } from "./investor-data"
+import type {
+  DashboardBucket,
+  DashboardHistoryInvoice,
+  DashboardHistoryItem,
+  DashboardPosition,
+  DashboardStats,
+} from "./investor-data"
 
 const HISTORY_LABEL: Record<DashboardHistoryItem["type"], string> = {
   deposit: "Deposit",
@@ -14,232 +28,302 @@ const HISTORY_LABEL: Record<DashboardHistoryItem["type"], string> = {
   repayment: "Repayment",
 }
 
-function statusTone(status: string): "positive" | "warning" | "danger" | "neutral" {
-  if (status === "repaid" || status === "open" || status === "active" || status === "recorded" || status === "bought" || status === "sold") {
-    return "positive"
-  }
-  if (status === "failed" || status === "declined") return "danger"
-  if (status === "paused" || status === "pending") return "warning"
-  return "neutral"
-}
-
 export function Buckets({
   buckets,
+  features,
   onCreate,
   onEdit,
   onDelete,
   onStatus,
 }: {
   buckets: DashboardBucket[]
+  features: { id: string; name: string }[]
   onCreate: () => void
   onEdit: (bucket: DashboardBucket) => void
   onDelete: (id: string) => void
   onStatus: (id: string, status: "active" | "paused") => Promise<void>
 }) {
+  const featureName = new Map(features.map((feature) => [feature.id, feature.name]))
   return (
     <div>
       <div className="flex items-end justify-between gap-4">
-        <p className="text-sm text-neutral-500">Standing mandates stored for this investor.</p>
-        <button
-          type="button"
-          onClick={onCreate}
-          className="inline-flex h-9 items-center rounded-md bg-neutral-900 px-3 text-sm font-medium text-white"
-        >
-          Create Bucket
-        </button>
+        <p className="text-sm text-neutral-500">Your mandates. These decide which invoices we offer you.</p>
+        <Button size="sm" className="shrink-0" onClick={onCreate}>
+          Create Mandate
+        </Button>
       </div>
       <ul className="mt-4 space-y-3">
-        {buckets.length === 0 ? <li className="text-sm text-neutral-500">No buckets yet.</li> : null}
-        {buckets.map((bucket) => (
-          <li key={bucket.id} className="rounded-lg border border-border bg-white p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="font-medium">{bucket.name}</p>
-                <p className="mt-1 text-sm text-neutral-500">
-                  APR {formatApr(bucket.apr)} · risk {bucket.riskLow}–{bucket.riskHigh} · and
-                </p>
+        {buckets.length === 0 ? <li className="text-sm text-neutral-500">No mandates yet.</li> : null}
+        {buckets.map((bucket) => {
+          const active = bucket.status === "active"
+          const featureChips = bucket.featureChoices.flatMap((choice) => {
+            if (choice.mode !== "yes" && choice.mode !== "no") return []
+            const name = featureName.get(choice.id) ?? choice.id
+            return [choice.mode === "yes" ? `Has ${name}` : `Has not ${name}`]
+          })
+          return (
+            <Card key={bucket.id} as="li">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <p className="text-lg font-semibold tracking-tight text-neutral-900">{bucket.name}</p>
+                  <Badge tone={active ? "positive" : "warning"}>{active ? "Active" : "Paused"}</Badge>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button type="button" variant="quiet" size="sm" onClick={() => onEdit(bucket)}>
+                    Edit
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="quiet"
+                    size="sm"
+                    onClick={() => onStatus(bucket.id, active ? "paused" : "active")}
+                  >
+                    {active ? "Pause" : "Activate"}
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => onDelete(bucket.id)}
+                    className="inline-flex h-9 items-center rounded-md border border-red-200 bg-white px-3 text-sm font-medium text-red-700"
+                  >
+                    Delete
+                  </button>
+                </div>
               </div>
-              <StatusBadge tone={bucket.status === "active" ? "positive" : "warning"}>{bucket.status}</StatusBadge>
-            </div>
-            <div className="mt-3 flex flex-wrap gap-3 text-sm">
-              <button type="button" className="underline" onClick={() => onEdit(bucket)}>
-                Edit
-              </button>
-              <button
-                type="button"
-                className="underline"
-                onClick={() => onStatus(bucket.id, bucket.status === "active" ? "paused" : "active")}
-              >
-                {bucket.status === "active" ? "Pause" : "Activate"}
-              </button>
-              <button type="button" className="underline" onClick={() => onDelete(bucket.id)}>
-                Delete
-              </button>
-            </div>
-          </li>
-        ))}
+              <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 border-t border-border pt-4 text-sm">
+                <Fact numeric ink label="APR" value={formatApr(bucket.apr)} />
+                <Fact numeric ink label="Face value" value={`${formatAmount(bucket.faceMin)}–${formatAmount(bucket.faceMax)}`} />
+                <Fact numeric ink label="Tenor" value={tenorLabel(bucket.tenorMin, bucket.tenorMax)} />
+                <Fact numeric ink label="Risk" value={`${bucket.riskLow}–${bucket.riskHigh}`} />
+                <Fact numeric ink label="Capacity" value={capacityLabel(bucket)} />
+                <Fact numeric ink label="Countries" value={<MatchValues values={bucket.countries} />} />
+                <Fact numeric ink label="Currencies" value={<MatchValues values={bucket.currencies} />} />
+                <Fact numeric ink label="Industries" value={<MatchValues values={bucket.industries} />} />
+                {featureChips.length > 0 ? (
+                  <Fact numeric ink label="Features" value={<MatchValues values={featureChips} />} />
+                ) : null}
+              </dl>
+            </Card>
+          )
+        })}
       </ul>
     </div>
   )
 }
 
-export function Positions({ positions, rate }: { positions: DashboardPosition[] | undefined; rate: number | null }) {
-  const rows = positions ?? []
-  const today = useLocalDate()
-  if (rows.length === 0) return <p className="text-sm text-neutral-500">No owned invoices.</p>
+function MatchValues({ values }: { values: string[] }) {
+  if (values.length === 0) return <span className="font-normal text-neutral-500">Any</span>
   return (
-    <div className="overflow-x-auto rounded-lg border border-border bg-white">
-      <table className="w-max min-w-full text-left text-sm">
-        <thead className="border-b border-border text-xs tracking-wide text-neutral-500 uppercase">
-          <tr>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Invoice</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Customer</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Goods</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Issued / Due</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Duration</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Value</th>
-            <th className="px-3 py-3 font-medium whitespace-nowrap">Sell price</th>
-            <th className="w-72 px-3 py-3 font-medium whitespace-nowrap">Buckets</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((position) => (
-            <tr key={position.id} className="border-b border-border last:border-0">
-              <td className="px-3 py-3 font-medium whitespace-nowrap text-neutral-900">{position.documentId || "—"}</td>
-              <td className="max-w-40 truncate px-3 py-3" title={position.customer}>
-                {position.customer}
-              </td>
-              <td className="max-w-36 truncate px-3 py-3" title={position.goods || undefined}>
-                {position.goods || "—"}
-              </td>
-              <td className="px-3 py-3 align-top whitespace-nowrap">
-                <div>Issued {formatDateOnly(position.issued)}</div>
-                <div className="text-neutral-500">Due {formatDateOnly(position.dueDate)}</div>
-              </td>
-              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
-                {formatInvoiceDuration({
-                  today,
-                  issued: position.issued,
-                  due: position.dueDate,
-                  repaid: position.status === "repaid",
-                  repaidOn: position.repaidOn,
-                })}
-              </td>
-              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
-                <MoneyGroup rows={[{ amount: position.faceValue, currency: position.currency }]} rate={rate} compact />
-              </td>
-              <td className="px-3 py-3 whitespace-nowrap tabular-nums">
-                {position.soldPrice === null ? (
-                  "—"
-                ) : (
-                  <MoneyGroup rows={[{ amount: position.soldPrice, currency: position.currency }]} rate={rate} compact />
-                )}
-              </td>
-              <td className="w-72 px-3 py-3 align-top">
-                <BucketNames names={position.buckets} />
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <span className="flex flex-wrap gap-1">
+      {values.map((value) => (
+        <span key={value} className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-700">
+          {value}
+        </span>
+      ))}
+    </span>
   )
 }
 
-function BucketNames({ names }: { names: string[] }) {
-  if (names.length === 0) return <>—</>
-  return (
-    <ul className="max-w-72">
-      {names.map((name, index) => (
-        <li key={`${name}-${index}`} className="truncate" title={name}>
-          {name}
-        </li>
-      ))}
-    </ul>
+function tenorLabel(min: number | null, max: number | null) {
+  if (min === null && max === null) return "Any"
+  if (min === null) return `Up to ${max} days`
+  if (max === null) return `${min}+ days`
+  return `${min}–${max} days`
+}
+
+function capacityLabel(bucket: DashboardBucket) {
+  if (bucket.exposureKind === "portfolio_percent") {
+    return bucket.exposureLimitPercent === null ? "—" : `${formatAmount(bucket.exposureLimitPercent)}% of portfolio`
+  }
+  return bucket.exposureLimitUsd === null ? "—" : `${formatAmount(bucket.exposureLimitUsd)} USD`
+}
+
+type SortDir = "asc" | "desc"
+
+function positionSortValue(position: DashboardPosition, field: InvoiceSortKey, today: string): string | number | null {
+  if (field === "invoice") return position.documentId
+  if (field === "customer") return position.customer
+  if (field === "goods") return position.goods
+  if (field === "issued") return position.issued
+  if (field === "value") return position.faceValue
+  if (field === "sell") return position.soldPrice
+  if (field === "discount") return position.soldPrice === null ? null : position.faceValue - position.soldPrice
+  if (field === "buckets") return position.buckets.map((name) => name.trim()).find(Boolean) || null
+  if (position.status === "repaid") {
+    if (!position.repaidOn) return null
+    const days = daysUntilDue(position.issued, position.repaidOn)
+    return days === null || days < 0 ? null : days
+  }
+  return daysUntilDue(today, position.dueDate)
+}
+
+function compareSorted(left: string | number | null, right: string | number | null, dir: SortDir) {
+  if (left === null && right === null) return 0
+  if (left === null) return 1
+  if (right === null) return -1
+  if (left === right) return 0
+  const delta = left < right ? -1 : 1
+  return dir === "desc" ? -delta : delta
+}
+
+function sortPositions(positions: DashboardPosition[], field: InvoiceSortKey, dir: SortDir, today: string) {
+  return [...positions].sort((left, right) =>
+    compareSorted(positionSortValue(left, field, today), positionSortValue(right, field, today), dir),
   )
+}
+
+export function Positions({ positions, rate }: { positions: DashboardPosition[] | undefined; rate: number | null }) {
+  const today = useLocalDate()
+  const [sort, setSort] = useState<InvoiceSortKey>("issued")
+  const [dir, setDir] = useState<SortDir>("desc")
+  const source = positions ?? []
+  if (source.length === 0) return <p className="text-sm text-neutral-500">No owned invoices.</p>
+  const rows = sortPositions(source, sort, dir, today)
+
+  function onSort(key: InvoiceSortKey) {
+    if (sort === key) setDir((current) => (current === "asc" ? "desc" : "asc"))
+    else {
+      setSort(key)
+      setDir("asc")
+    }
+  }
+
+  return (
+    <InvoiceRecordTable
+      rows={rows.map(positionRecord)}
+      rate={rate}
+      today={today}
+      showBuckets
+      sort={sort}
+      dir={dir}
+      onSort={onSort}
+    />
+  )
+}
+
+function positionRecord(position: DashboardPosition): InvoiceRecord {
+  return {
+    id: position.id,
+    documentId: position.documentId,
+    customer: position.customer,
+    customerId: position.customerId || undefined,
+    goods: position.goods,
+    issued: position.issued,
+    dueDate: position.dueDate,
+    repaid: position.status === "repaid",
+    repaidOn: position.repaidOn,
+    faceValue: position.faceValue,
+    currency: position.currency,
+    price: position.soldPrice,
+    tenorFrom: position.soldDate,
+    saleRate: position.saleRate,
+    buckets: position.buckets,
+  }
 }
 
 export function History({ items, rate }: { items: DashboardHistoryItem[]; rate: number | null }) {
+  const today = useLocalDate()
   if (items.length === 0) {
     return <p className="text-sm text-neutral-500">No deposits, withdrawals, purchases, sales, or repayments yet.</p>
   }
   return (
     <ul className="space-y-3">
       {items.map((item) => (
-        <li key={item.id} className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-border bg-white p-4">
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="font-medium">{HISTORY_LABEL[item.type]}</p>
-              <StatusBadge tone={statusTone(item.status)}>{item.status}</StatusBadge>
-            </div>
-            <p className="mt-1 text-sm text-neutral-500">{item.detail}</p>
-            <p className="mt-1 text-xs text-neutral-500">{formatWhen(item.at)}</p>
-          </div>
-          <div className="text-sm font-semibold tabular-nums">
-            {item.amount === null ? "—" : <MoneyGroup rows={[{ amount: item.amount, currency: item.unit }]} rate={rate} compact />}
-          </div>
-        </li>
+        <HistoryEntry key={item.id} item={item} rate={rate} today={today} />
       ))}
     </ul>
   )
+}
+
+function HistoryEntry({ item, rate, today }: { item: DashboardHistoryItem; rate: number | null; today: string }) {
+  const [open, setOpen] = useState(false)
+  const invoice = item.invoice
+  return (
+    <Card as="li">
+      <div className="flex items-end justify-between gap-3">
+        <div>
+          <p className="text-sm text-neutral-500">{formatWhen(item.at)}</p>
+          {invoice ? (
+            <button
+              type="button"
+              aria-expanded={open}
+              onClick={() => setOpen((current) => !current)}
+              className="mt-1 inline-flex items-center gap-1.5 text-lg font-semibold tracking-tight text-neutral-900"
+            >
+              {HISTORY_LABEL[item.type]}
+              <Chevron open={open} />
+            </button>
+          ) : (
+            <p className="mt-1 text-lg font-semibold tracking-tight text-neutral-900">{HISTORY_LABEL[item.type]}</p>
+          )}
+        </div>
+        <div className="text-sm font-semibold tabular-nums">
+          {item.amount === null ? (
+            "—"
+          ) : (
+            <MoneyGroup
+              rows={[{ amount: item.amount, currency: item.unit }]}
+              rate={item.type === "sale" || item.type === "purchase" ? invoice?.saleRate ?? rate : rate}
+              compact
+            />
+          )}
+        </div>
+      </div>
+      {invoice && open ? <InvoiceFacts row={historyRecord(item.id, invoice)} rate={rate} today={today} /> : null}
+    </Card>
+  )
+}
+
+function historyRecord(id: string, invoice: DashboardHistoryInvoice): InvoiceRecord {
+  return {
+    id,
+    documentId: invoice.documentId,
+    customer: invoice.customer,
+    customerId: invoice.customerId || undefined,
+    goods: invoice.goods,
+    issued: invoice.issued,
+    dueDate: invoice.dueDate,
+    repaid: invoice.repaid,
+    repaidOn: invoice.repaidOn,
+    faceValue: invoice.faceValue,
+    currency: invoice.currency,
+    price: invoice.soldPrice,
+    tenorFrom: invoice.soldDate,
+    saleRate: invoice.saleRate,
+    buckets: invoice.buckets,
+    buyer: invoice.buyer,
+  }
 }
 
 export function Stats({ stats, rate }: { stats: DashboardStats; rate: number | null }) {
   const profit = stats.profitLoss
   return (
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-      <StatTile
+      <Stat
+        as="div"
+        padding="tile"
         label="Profit / loss"
         value={profit === null ? "—" : <MoneyGroup rows={stats.profitRows} rate={rate} signed />}
         hint="Realized on repaid invoices"
         tone={profit === null || profit === 0 ? "neutral" : profit > 0 ? "positive" : "negative"}
       />
-      <StatTile
+      <Stat
+        as="div"
+        padding="tile"
         label="Volume"
         value={stats.volumeRows.length === 0 ? "0.00 USD" : <MoneyGroup rows={stats.volumeRows} rate={rate} />}
         hint="Sum of sold prices"
+        tone="neutral"
       />
-      <StatTile label="Positions" value={String(stats.positions)} hint="Open owned invoices" />
-      <StatTile
+      <Stat as="div" padding="tile" tone="neutral" label="Positions" value={String(stats.positions)} hint="Open owned invoices" />
+      <Stat
+        as="div"
+        padding="tile"
         label="Biggest win"
         value={stats.biggestWin === null ? "—" : <MoneyGroup rows={[stats.biggestWin]} rate={rate} signed />}
         hint="Largest realized gain"
         tone={stats.biggestWin !== null && stats.biggestWin.amount > 0 ? "positive" : "neutral"}
       />
-      <StatTile label="Joined" value={formatJoined(stats.joined)} />
+      <Stat as="div" padding="tile" tone="neutral" label="Joined" value={formatJoined(stats.joined)} />
     </div>
   )
-}
-
-function StatTile({
-  label,
-  value,
-  hint,
-  tone = "neutral",
-}: {
-  label: string
-  value: ReactNode
-  hint?: string
-  tone?: "neutral" | "positive" | "negative"
-}) {
-  const color = tone === "positive" ? "text-emerald-700" : tone === "negative" ? "text-red-700" : "text-neutral-900"
-  return (
-    <div className="rounded-lg border border-border bg-white px-5 py-4">
-      <p className="text-xs font-medium tracking-wide text-neutral-500 uppercase">{label}</p>
-      <div className={`mt-2 text-2xl font-semibold tracking-tight tabular-nums ${color}`}>{value}</div>
-      {hint ? <p className="mt-1 text-xs text-neutral-500">{hint}</p> : null}
-    </div>
-  )
-}
-
-function StatusBadge({ tone, children }: { tone: "positive" | "warning" | "danger" | "neutral"; children: string }) {
-  const color =
-    tone === "positive"
-      ? "bg-emerald-50 text-emerald-700"
-      : tone === "warning"
-        ? "bg-amber-50 text-amber-700"
-        : tone === "danger"
-          ? "bg-red-50 text-red-700"
-          : "bg-neutral-100 text-neutral-600"
-  return <span className={`inline-flex rounded-full px-2 py-0.5 text-xs font-medium ${color}`}>{children}</span>
 }

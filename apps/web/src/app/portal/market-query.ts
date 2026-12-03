@@ -5,6 +5,10 @@ export type FeatureChoice = {
   mode: FeatureMode
 }
 
+export type MarketBook = "open" | "history" | "all"
+
+export type MarketWindow = "90" | "365" | "all"
+
 export type MarketQuery = {
   applied: boolean
   regions: string[]
@@ -15,6 +19,8 @@ export type MarketQuery = {
   companyScope: string
   riskLow: number | null
   riskHigh: number | null
+  book: MarketBook
+  window: MarketWindow
 }
 
 export type MarketFilter = {
@@ -78,7 +84,21 @@ export function parseMarketQuery(query: Record<string, string | string[] | undef
     companyScope: one(query.companyScope),
     riskLow,
     riskHigh,
+    book: marketBook(query.book),
+    window: marketWindow(query.window),
   }
+}
+
+function marketBook(value: string | string[] | undefined): MarketBook {
+  const text = one(value)
+  if (text === "open" || text === "history") return text
+  return "all"
+}
+
+function marketWindow(value: string | string[] | undefined): MarketWindow {
+  const text = one(value)
+  if (text === "90" || text === "365") return text
+  return "all"
 }
 
 export function companySelection(scope: string, options: string[], picked: string[]) {
@@ -106,5 +126,6 @@ export function featureSelection(options: string[], picked: FeatureChoice[]): Fe
 export function marketFiltersActive(query: MarketQuery) {
   const riskChanged = query.riskLow !== RISK_LOW_DEFAULT || query.riskHigh !== RISK_HIGH_DEFAULT
   const featuresChanged = query.features.some((feature) => feature.mode !== "any")
-  return query.applied || riskChanged || featuresChanged
+  const viewChanged = query.book !== "all" || query.window !== "all"
+  return query.applied || riskChanged || featuresChanged || viewChanged
 }

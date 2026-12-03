@@ -1,4 +1,5 @@
 import { ProcessTracker } from "../portal/process-tracker"
+import { Card } from "@/app/ui/card"
 import { ledgerSocketUrl } from "@/ledger/socket"
 import type { WalletSession } from "../portal/session"
 import { PortfolioRow } from "./portfolio-cards"
@@ -9,7 +10,7 @@ import { WalletHeader } from "./wallet-header"
 export function DashboardError({ detail }: { detail: string }) {
   return (
     <main className="flex flex-1 items-center justify-center px-6 py-16">
-      <p className="w-full max-w-md rounded-2xl border border-border bg-surface p-6 text-sm text-red-700">{detail}</p>
+      <Card variant="surface" padding="lg" className="w-full max-w-md text-sm text-red-700">{detail}</Card>
     </main>
   )
 }
@@ -32,7 +33,7 @@ export async function DashboardView({ session, viewAddress }: { session: WalletS
   return (
     <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-6 py-10">
       <header className="flex items-center justify-between gap-4">
-        <h1 className="text-2xl font-semibold tracking-tight">{session.organisation || session.username}</h1>
+        <h1 className="text-3xl font-semibold tracking-tight text-neutral-900">{session.organisation || session.username}</h1>
         <WalletHeader />
       </header>
       <ProcessTracker socketUrl={ledgerSocketUrl()}>

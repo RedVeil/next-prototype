@@ -21,6 +21,7 @@ import {
   storeSignedBid,
 } from "@/auction/domain"
 import type { WalletSignPayload } from "@/auction/verify"
+import { loadUsdRate } from "@/app/match/rate"
 import { actingOrganisation } from "./role-session"
 
 function refresh() {
@@ -79,13 +80,15 @@ export async function loadInvestorQuote(
   }
 }
 
-export async function loadSellerQuote(invoiceId: string): Promise<{ error: string } | { auction: SellerAuction }> {
+export async function loadSellerQuote(
+  invoiceId: string,
+): Promise<{ error: string } | { auction: SellerAuction; rate: number | null }> {
   const current = await seller()
   if (!signedIn(current)) return current
   try {
-    const auction = await loadSellerAuction(current.organisationId, invoiceId)
+    const [auction, rate] = await Promise.all([loadSellerAuction(current.organisationId, invoiceId), loadUsdRate()])
     if (!auction) return { error: "That invoice belongs to another seller." }
-    return { auction }
+    return { auction, rate }
   } catch (error) {
     return { error: error instanceof Error ? error.message : "The auction could not be loaded." }
   }
@@ -145,10 +148,10 @@ export async function settleAccept(roundId: string) {
   return result
 }
 
-export async function startBid(invitationId: string) {
+export async function startBid(invitationId: string, rlusd?: number | null) {
   const current = await investor()
   if (!signedIn(current)) return current
-  return prepareBid(current.organisationId, current.identityId, invitationId)
+  return prepareBid(current.organisationId, current.identityId, invitationId, rlusd)
 }
 
 export async function submitBid(invitationId: string, bid: WalletSignPayload | null) {

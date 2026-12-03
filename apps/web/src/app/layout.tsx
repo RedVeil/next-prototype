@@ -34,7 +34,6 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <WalletProviders
           network={walletNetwork()}
           xamanApiKey={process.env.XUMM_API_KEY ?? ""}
-          walletConnectProjectId={process.env.WALLETCONNECT_PROJECT_ID ?? ""}
         >
           <div className="flex min-h-0 flex-1 flex-col">{children}</div>
         </WalletProviders>

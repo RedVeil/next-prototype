@@ -37,15 +37,36 @@ export type DashboardPosition = {
   id: string
   documentId: string
   customer: string
+  customerId: string
   goods: string
   issued: string
   faceValue: number
   currency: string
   soldPrice: number | null
+  soldDate: string | null
+  saleRate: number | null
   dueDate: string
   repaidOn: string | null
   buckets: string[]
   status: string
+}
+
+export type DashboardHistoryInvoice = {
+  documentId: string
+  customer: string
+  customerId: string
+  goods: string
+  issued: string
+  dueDate: string
+  faceValue: number
+  currency: string
+  soldPrice: number | null
+  soldDate: string | null
+  saleRate: number | null
+  repaid: boolean
+  repaidOn: string | null
+  buckets: string[]
+  buyer: string | null
 }
 
 export type DashboardHistoryItem = {
@@ -56,6 +77,7 @@ export type DashboardHistoryItem = {
   at: string | null
   status: string
   detail: string
+  invoice: DashboardHistoryInvoice | null
 }
 
 export type DashboardStats = {
@@ -135,6 +157,27 @@ function dateOnly(value: unknown) {
   return String(value ?? "").slice(0, 10)
 }
 
+function soldOn(value: unknown) {
+  const date = dateOnly(value)
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null
+}
+
+export async function wonSaleRates(invoiceIds: string[]): Promise<Map<string, number>> {
+  const ids = [...new Set(invoiceIds.filter(Boolean))]
+  const rates = new Map<string, number>()
+  if (ids.length === 0) return rates
+  const supabase = createServiceClient()
+  const result = await supabase.from("invoice_offers").select("invoice_id, fx_rate").in("invoice_id", ids).eq("status", "won")
+  if (result.error) throw new Error(result.error.message)
+  for (const row of result.data ?? []) {
+    const id = String(row.invoice_id)
+    if (rates.has(id)) continue
+    const rate = Number(row.fx_rate)
+    if (Number.isFinite(rate) && rate > 0) rates.set(id, rate)
+  }
+  return rates
+}
+
 function addMoney(rows: Map<string, number>, currency: string, amount: number) {
   const code = currency.trim().toUpperCase() || currency
   rows.set(code, (rows.get(code) ?? 0) + amount)
@@ -197,7 +240,7 @@ async function bucketNames(supabase: ServiceClient, organisationId: string, rows
 
 function invoiceLabels(row: InvoiceRow, obligorName: Map<string, string>, bucketName: Map<string, string>) {
   const obligor = obligorName.get(String(row.obligor_organisation_id)) || "Invoice"
-  const bucket = bucketName.get(String(row.buyer_bucket_id ?? "")) ?? "Bucket"
+  const bucket = bucketName.get(String(row.buyer_bucket_id ?? "")) ?? "Mandate"
   return { obligor, bucket, currency: String(row.currency) }
 }
 
@@ -270,17 +313,21 @@ function positionFrom(
   buckets: string[],
   goods: string,
   status: string,
+  saleRate: number | null,
 ): DashboardPosition {
   const obligor = obligorName.get(String(row.obligor_organisation_id)) || "—"
   return {
     id: String(row.id),
     documentId: String(row.document_id ?? ""),
     customer: obligor,
+    customerId: String(row.obligor_organisation_id ?? ""),
     goods,
     issued: dateOnly(row.origination_date),
     faceValue: num(row.face_value),
     currency: String(row.currency),
     soldPrice: optionalNum(row.sold_price),
+    soldDate: soldOn(row.sold_date),
+    saleRate,
     dueDate: dateOnly(row.due_date),
     repaidOn: row.repaid && row.repaid_date ? dateOnly(row.repaid_date) : null,
     buckets,
@@ -291,13 +338,12 @@ function positionFrom(
 async function positionsFor(organisationId: string, repaid?: boolean) {
   const supabase = createServiceClient()
   const rows = await loadInvoices(supabase, organisationId, repaid)
-  const [obligors, buckets, goods] = await Promise.all([
+  const invoiceIds = rows.map((row) => String(row.id))
+  const [obligors, buckets, goods, saleRates] = await Promise.all([
     obligorNames(supabase, rows),
     matchedBuckets(supabase, organisationId, rows),
-    invoiceGoods(
-      supabase,
-      rows.map((row) => String(row.id)),
-    ),
+    invoiceGoods(supabase, invoiceIds),
+    wonSaleRates(invoiceIds),
   ])
   return rows
     .filter((row) => repaid !== false || !row.repaid)
@@ -308,8 +354,43 @@ async function positionsFor(organisationId: string, repaid?: boolean) {
         buckets.get(String(row.id)) ?? [],
         goods.get(String(row.id)) ?? "",
         row.repaid ? "repaid" : "open",
+        saleRates.get(String(row.id)) ?? null,
       ),
     )
+}
+
+function historyInvoice(
+  row: InvoiceRow,
+  obligorName: Map<string, string>,
+  goods: Map<string, string>,
+  buckets: string[],
+  buyer: string | null,
+  saleRate: number | null,
+): DashboardHistoryInvoice {
+  return {
+    documentId: String(row.document_id ?? ""),
+    customer: obligorName.get(String(row.obligor_organisation_id)) || "—",
+    customerId: String(row.obligor_organisation_id ?? ""),
+    goods: goods.get(String(row.id)) ?? "",
+    issued: dateOnly(row.origination_date),
+    dueDate: dateOnly(row.due_date),
+    faceValue: num(row.face_value),
+    currency: String(row.currency),
+    soldPrice: optionalNum(row.sold_price),
+    soldDate: soldOn(row.sold_date),
+    saleRate,
+    repaid: Boolean(row.repaid),
+    repaidOn: row.repaid && row.repaid_date ? dateOnly(row.repaid_date) : null,
+    buckets,
+    buyer,
+  }
+}
+
+function historyBuckets(row: InvoiceRow, matched: Map<string, string[]>, bucketName: Map<string, string>) {
+  const names = matched.get(String(row.id))
+  if (names && names.length > 0) return names
+  const name = bucketName.get(String(row.buyer_bucket_id ?? ""))
+  return name ? [name] : []
 }
 
 function historyFrom(
@@ -319,6 +400,9 @@ function historyFrom(
   movementRows: MovementRow[],
   sales: SoldInvoiceRow[] = [],
   buyerName: Map<string, string> = new Map(),
+  goods: Map<string, string> = new Map(),
+  purchaseBuckets: Map<string, string[]> = new Map(),
+  saleRates: Map<string, number> = new Map(),
 ) {
   const history: DashboardHistoryItem[] = []
   const repaymentInvoices = new Set(
@@ -326,6 +410,7 @@ function historyFrom(
       .filter((row) => row.kind === "repayment" && typeof row.invoice_id === "string")
       .map((row) => row.invoice_id as string),
   )
+  const purchaseById = new Map(rows.map((row) => [String(row.id), row]))
   const obligorByInvoice = new Map<string, string>()
 
   for (const row of sales) {
@@ -340,12 +425,21 @@ function historyFrom(
       at: row.sold_date ? dateOnly(row.sold_date) : String(row.created_at ?? ""),
       status: "sold",
       detail: `${obligor} · ${buyer}`,
+      invoice: historyInvoice(row, obligorName, goods, [], buyer, saleRates.get(String(row.id)) ?? null),
     })
   }
 
   for (const row of rows) {
     const sold = optionalNum(row.sold_price)
     const { obligor, bucket, currency } = invoiceLabels(row, obligorName, bucketName)
+    const invoice = historyInvoice(
+      row,
+      obligorName,
+      goods,
+      historyBuckets(row, purchaseBuckets, bucketName),
+      null,
+      saleRates.get(String(row.id)) ?? null,
+    )
     obligorByInvoice.set(String(row.id), obligor)
     history.push({
       id: `purchase:${String(row.id)}`,
@@ -355,6 +449,7 @@ function historyFrom(
       at: row.sold_date ? dateOnly(row.sold_date) : String(row.created_at ?? ""),
       status: "bought",
       detail: `${obligor} · ${bucket}`,
+      invoice,
     })
     if (row.repaid && sold !== null && !repaymentInvoices.has(String(row.id))) {
       history.push({
@@ -365,6 +460,7 @@ function historyFrom(
         at: row.repaid_date ? dateOnly(row.repaid_date) : dateOnly(row.due_date) || null,
         status: "repaid",
         detail: obligor,
+        invoice,
       })
     }
   }
@@ -372,6 +468,7 @@ function historyFrom(
   for (const row of movementRows) {
     const kind = row.kind === "withdrawal" ? "withdrawal" : row.kind === "repayment" ? "repayment" : "deposit"
     const invoiceId = typeof row.invoice_id === "string" ? row.invoice_id : ""
+    const source = kind === "repayment" ? purchaseById.get(invoiceId) : undefined
     history.push({
       id: `${kind}:${String(row.id)}`,
       type: kind,
@@ -385,6 +482,16 @@ function historyFrom(
           : kind === "deposit"
             ? "Deposit"
             : "Withdrawal",
+      invoice: source
+        ? historyInvoice(
+            source,
+            obligorName,
+            goods,
+            historyBuckets(source, purchaseBuckets, bucketName),
+            null,
+            saleRates.get(String(source.id)) ?? null,
+          )
+        : null,
     })
   }
 
@@ -537,15 +644,19 @@ export async function loadInvestorHistory(organisationId: string): Promise<Dashb
     loadMovements(),
     loadSoldInvoices(supabase, organisationId),
   ])
-  const [obligors, buckets, buyers] = await Promise.all([
+  const invoiceIds = [...new Set([...rows, ...sales].map((row) => String(row.id)))]
+  const [obligors, buckets, buyers, goods, purchaseBuckets, saleRates] = await Promise.all([
     obligorNames(supabase, [...rows, ...sales]),
     bucketNames(supabase, organisationId, rows),
     organisationNames(
       supabase,
       sales.map((row) => String(row.buyer_organisation_id ?? "")),
     ),
+    invoiceGoods(supabase, invoiceIds),
+    matchedBuckets(supabase, organisationId, rows),
+    wonSaleRates(invoiceIds),
   ])
-  return historyFrom(rows, obligors, buckets, movements, sales, buyers)
+  return historyFrom(rows, obligors, buckets, movements, sales, buyers, goods, purchaseBuckets, saleRates)
 }
 
 export async function loadInvestorStats(organisationId: string): Promise<DashboardStats> {

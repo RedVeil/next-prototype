@@ -3,57 +3,40 @@
 import { useActionState, useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
 import type { ActionState } from "@/app/sandbox/actions"
+import { Button } from "@/app/ui/button"
+import { Dialog } from "@/app/ui/dialog"
+import { Field } from "@/app/ui/field"
+import { FormGroup } from "@/app/ui/form-group"
+import { Select } from "@/app/ui/select"
 import { createSellerInvoice } from "./dashboard-actions"
 import { saveAuctionDuration } from "./auction-actions"
 
 const inputClass =
   "mt-1 w-full rounded-md border border-border bg-white px-3 py-2 text-sm text-neutral-900 outline-none focus:border-neutral-400"
 
+const NEW_OBLIGOR = "new"
+
 export function AddInvoiceButton({
   organisations,
   label = "Add invoice",
   fullWidth = false,
+  variant = "primary",
 }: {
   organisations: { id: string; legalName: string }[]
   label?: string
   fullWidth?: boolean
+  variant?: "primary" | "secondary"
 }) {
   const [open, setOpen] = useState(false)
   return (
     <>
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className={`inline-flex h-10 items-center justify-center rounded-md bg-neutral-900 px-4 text-sm font-medium text-white ${fullWidth ? "w-full" : ""}`}
-      >
+      <Button variant={variant} fullWidth={fullWidth} onClick={() => setOpen(true)}>
         {label}
-      </button>
+      </Button>
       {open ? (
-        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/40 px-4 py-10" onClick={() => setOpen(false)}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="add-invoice-title"
-            className="w-full max-w-lg rounded-lg border border-border bg-white p-5 shadow-lg"
-            onClick={(event) => event.stopPropagation()}
-          >
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <h2 id="add-invoice-title" className="text-lg font-semibold tracking-tight">
-                  Add invoice
-                </h2>
-                <p className="mt-1 text-sm text-neutral-500">Store an invoice issued by this organisation.</p>
-              </div>
-              <button type="button" onClick={() => setOpen(false)} className="text-sm text-neutral-500" aria-label="Close">
-                Close
-              </button>
-            </div>
-            <InvoiceForm
-              organisations={organisations}
-              onSaved={() => setOpen(false)}
-            />
-          </div>
-        </div>
+        <Dialog title="Add invoice" size="xl" bodyClassName="" onClose={() => setOpen(false)}>
+          <InvoiceForm organisations={organisations} onSaved={() => setOpen(false)} />
+        </Dialog>
       ) : null}
     </>
   )
@@ -67,6 +50,8 @@ function InvoiceForm({
   onSaved: () => void
 }) {
   const [state, action, pending] = useActionState(createSellerInvoice, null)
+  const [obligorChoice, setObligorChoice] = useState("")
+  const creatingObligor = obligorChoice === NEW_OBLIGOR
   const router = useRouter()
   const onSavedRef = useRef(onSaved)
   onSavedRef.current = onSaved
@@ -77,62 +62,74 @@ function InvoiceForm({
   }, [router, state])
 
   return (
-    <form action={action} className="mt-4 grid gap-3">
-      <label className="block text-sm text-neutral-600">
-        Document id
-        <input name="document_id" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Obligor
-        <select name="obligor_organisation_id" className={inputClass} defaultValue="">
-          <option value="">Add a new obligor</option>
-          {organisations.map((organisation) => (
-            <option key={organisation.id} value={organisation.id}>
-              {organisation.legalName}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="block text-sm text-neutral-600">
-        New obligor name
-        <input name="obligor_name" className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        New obligor company id
-        <input name="obligor_company_id" className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Face value
-        <input name="face_value" type="number" min="0" step="0.01" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Currency
-        <input name="currency" required defaultValue="BRL" className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Origination date
-        <input name="origination_date" type="date" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Due date
-        <input name="due_date" type="date" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Product
-        <input name="product" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Amount
-        <input name="line_amount" type="number" min="0" step="0.01" required className={inputClass} />
-      </label>
-      <label className="block text-sm text-neutral-600">
-        Unit
-        <input name="unit" required placeholder="tons, units, hours" className={inputClass} />
-      </label>
-      <FormFeedback state={state} />
-      <button type="submit" disabled={pending} className="h-10 rounded-md bg-neutral-900 text-sm font-medium text-white disabled:opacity-60">
-        {pending ? "Saving" : "Save invoice"}
-      </button>
+    <form action={action} className="mt-5">
+      <input type="hidden" name="obligor_organisation_id" value={creatingObligor ? "" : obligorChoice} />
+      <div className="grid gap-3">
+        <FormGroup title="Invoice">
+          <Field label="Document id" wide>
+            <input name="document_id" required className={inputClass} />
+          </Field>
+          <Field label="Face value">
+            <input name="face_value" type="number" min="0" step="0.01" required className={inputClass} />
+          </Field>
+          <Field label="Currency">
+            <input name="currency" required defaultValue="BRL" className={inputClass} />
+          </Field>
+          <Field label="Origination date">
+            <input name="origination_date" type="date" required className={inputClass} />
+          </Field>
+          <Field label="Due date">
+            <input name="due_date" type="date" required className={inputClass} />
+          </Field>
+        </FormGroup>
+        <FormGroup title="Obligor">
+          <Field label="Obligor" wide>
+            <Select
+              required
+              value={obligorChoice}
+              onChange={(event) => setObligorChoice(event.target.value)}
+              className="mt-1 w-full"
+            >
+              <option value="" disabled>
+                Select an obligor
+              </option>
+              <option value={NEW_OBLIGOR}>New Obligor</option>
+              {organisations.map((organisation) => (
+                <option key={organisation.id} value={organisation.id}>
+                  {organisation.legalName}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          {creatingObligor ? (
+            <>
+              <Field label="Name">
+                <input name="obligor_name" required className={inputClass} />
+              </Field>
+              <Field label="Company id">
+                <input name="obligor_company_id" required className={inputClass} />
+              </Field>
+            </>
+          ) : null}
+        </FormGroup>
+        <FormGroup title="Line">
+          <Field label="Product" wide>
+            <input name="product" required className={inputClass} />
+          </Field>
+          <Field label="Amount">
+            <input name="line_amount" type="number" min="0" step="0.01" required className={inputClass} />
+          </Field>
+          <Field label="Unit">
+            <input name="unit" required placeholder="tons, units, hours" className={inputClass} />
+          </Field>
+        </FormGroup>
+      </div>
+      <div className="mt-4 grid gap-3">
+        <FormFeedback state={state} />
+        <Button type="submit" disabled={pending} fullWidth>
+          {pending ? "Saving" : "Save invoice"}
+        </Button>
+      </div>
     </form>
   )
 }
@@ -208,8 +205,7 @@ export function AuctionDurationForm({
       }}
       className={compact ? "grid gap-2" : "flex items-end gap-2"}
     >
-      <label className="text-sm text-neutral-600">
-        {compact ? "Hours" : "Auction hours"}
+      <Field label={compact ? "Hours" : "Auction hours"}>
         <input
           name="hours"
           type="number"
@@ -221,10 +217,10 @@ export function AuctionDurationForm({
           aria-label="Auction hours"
           className={`mt-1 block rounded-md border border-border bg-white px-3 text-sm text-neutral-900 ${compact ? "h-9 w-full" : "h-10 w-24"}`}
         />
-      </label>
-      <button type="submit" disabled={pending} className="h-9 rounded-md border border-border px-3 text-sm font-medium disabled:opacity-60">
+      </Field>
+      <Button type="submit" variant="quiet" size="sm" disabled={pending}>
         {pending ? "Saving" : "Save"}
-      </button>
+      </Button>
       {state && "error" in state && state.error ? <p className="text-xs text-red-700">{state.error}</p> : null}
     </form>
   )

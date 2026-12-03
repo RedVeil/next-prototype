@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import { useSigner, useWallet, useWalletModal } from "@xrpl-commons/xrpl-connect-react"
 import { isWalletError, WalletErrorCode } from "xrpl-connect"
 import { signAccount, signBatchAuthorization } from "@/ledger/xaman-sign"
+import { Button } from "@/app/ui/button"
 import {
   declineInvite,
   finishCancellation,
@@ -59,6 +60,7 @@ function watchOrFinish(
   result: object,
   settle: () => Promise<{ error?: string; message?: string; pending?: boolean }>,
   onDone?: () => void,
+  onInteract?: () => void,
 ) {
   const hashes = hashesOf(result)
   if ("pending" in result && result.pending && hashes.length > 0) {
@@ -70,25 +72,27 @@ function watchOrFinish(
       settle,
       onDone,
     })
+    onInteract?.()
     return detailOf(result) || "Submitted. Watching the ledger."
   }
   onDone?.()
   return detailOf(result)
 }
 
-const button = "h-10 rounded-md bg-neutral-900 px-4 text-sm font-medium text-white disabled:opacity-60"
-const quiet = "h-10 rounded-md border border-border px-4 text-sm font-medium disabled:opacity-60"
-
 export function SetupSigner({
   invoiceId,
   roundId,
   pendingLedger,
   onChanged,
+  onInteract,
+  className = "mt-4",
 }: {
   invoiceId: string
   roundId: string | null
   pendingLedger: boolean
   onChanged?: () => void
+  onInteract?: () => void
+  className?: string
 }) {
   const { account } = useWallet()
   const { open, ready } = useWalletModal()
@@ -107,7 +111,7 @@ export function SetupSigner({
       }
       if (pendingLedger && roundId) {
         const checked = await submitSetup(roundId, [])
-        setDetail(watchOrFinish("Auction setup", checked, () => submitSetup(roundId, [])))
+        setDetail(watchOrFinish("Auction setup", checked, () => submitSetup(roundId, []), undefined, onInteract))
         router.refresh()
         onChanged?.()
         return
@@ -124,7 +128,7 @@ export function SetupSigner({
           setDetail(detailOf(opened) || "Setup is waiting for the ledger.")
           return
         }
-        setDetail(watchOrFinish("Auction setup", opened, () => submitSetup(pendingRoundId, [])))
+        setDetail(watchOrFinish("Auction setup", opened, () => submitSetup(pendingRoundId, []), undefined, onInteract))
         router.refresh()
         onChanged?.()
         return
@@ -162,6 +166,7 @@ export function SetupSigner({
       })
       setDetail("Signing setup. Progress is in the toast.")
       onChanged?.()
+      onInteract?.()
     } catch (error) {
       setDetail(walletMessage(error))
     } finally {
@@ -170,10 +175,10 @@ export function SetupSigner({
   }
 
   return (
-    <div className="mt-4">
-      <button type="button" disabled={pending || !ready} onClick={() => void signSetup()} className={button}>
-        {pending ? "Signing" : pendingLedger ? "Check the ledger" : "Sign setup"}
-      </button>
+    <div className={className}>
+      <Button disabled={pending || !ready} onClick={() => void signSetup()}>
+        {pending ? "Signing" : pendingLedger ? "Check the ledger" : "Request"}
+      </Button>
       {detail ? <p className="mt-2 text-sm text-neutral-700">{detail}</p> : null}
     </div>
   )
@@ -183,10 +188,18 @@ export function CloseSigner({
   roundId,
   pendingLedger,
   onChanged,
+  onInteract,
+  label = "Sign to close",
+  variant = "primary",
+  className = "mt-4",
 }: {
   roundId: string
   pendingLedger: boolean
   onChanged?: () => void
+  onInteract?: () => void
+  label?: string
+  variant?: "primary" | "secondary"
+  className?: string
 }) {
   const { account } = useWallet()
   const { open, ready } = useWalletModal()
@@ -205,7 +218,7 @@ export function CloseSigner({
       }
       if (pendingLedger) {
         const checked = await submitClose(roundId, [])
-        setDetail(watchOrFinish("Close auction", checked, () => submitClose(roundId, []), () => onChanged?.()))
+        setDetail(watchOrFinish("Close auction", checked, () => submitClose(roundId, []), () => onChanged?.(), onInteract))
         router.refresh()
         onChanged?.()
         return
@@ -216,7 +229,7 @@ export function CloseSigner({
         return
       }
       if ("pending" in prepared && prepared.pending) {
-        setDetail(watchOrFinish("Close auction", prepared, () => submitClose(roundId, []), () => onChanged?.()))
+        setDetail(watchOrFinish("Close auction", prepared, () => submitClose(roundId, []), () => onChanged?.(), onInteract))
         router.refresh()
         onChanged?.()
         return
@@ -254,6 +267,7 @@ export function CloseSigner({
       })
       setDetail("Signing the close. Progress is in the toast.")
       onChanged?.()
+      onInteract?.()
     } catch (error) {
       setDetail(walletMessage(error))
     } finally {
@@ -262,10 +276,10 @@ export function CloseSigner({
   }
 
   return (
-    <div className="mt-4">
-      <button type="button" disabled={pending || !ready} onClick={() => void closeAuction()} className={button}>
-        {pending ? "Signing" : pendingLedger ? "Check the ledger" : "Sign to close"}
-      </button>
+    <div className={className}>
+      <Button variant={variant === "secondary" ? "secondary" : "primary"} disabled={pending || !ready} onClick={() => void closeAuction()}>
+        {pending ? "Signing" : pendingLedger ? "Check the ledger" : label}
+      </Button>
       {detail ? <p className="mt-2 text-sm text-neutral-700">{detail}</p> : null}
     </div>
   )
@@ -274,11 +288,19 @@ export function CloseSigner({
 export function AcceptSigner({
   roundId,
   pendingLedger = false,
+  disabled = false,
+  label = "Accept best bid",
   onChanged,
+  onInteract,
+  className = "mt-4",
 }: {
   roundId: string
   pendingLedger?: boolean
+  disabled?: boolean
+  label?: string
   onChanged?: () => void
+  onInteract?: () => void
+  className?: string
 }) {
   const { account } = useWallet()
   const { open, ready } = useWalletModal()
@@ -297,7 +319,7 @@ export function AcceptSigner({
       }
       if (pendingLedger) {
         const checked = await settleAccept(roundId)
-        setDetail(watchOrFinish("Accept bid", checked, () => settleAccept(roundId), () => onChanged?.()))
+        setDetail(watchOrFinish("Accept bid", checked, () => settleAccept(roundId), () => onChanged?.(), onInteract))
         router.refresh()
         onChanged?.()
         return
@@ -334,6 +356,7 @@ export function AcceptSigner({
       })
       setDetail("Signing acceptance. Progress is in the toast.")
       onChanged?.()
+      onInteract?.()
     } catch (error) {
       setDetail(walletMessage(error))
     } finally {
@@ -342,10 +365,10 @@ export function AcceptSigner({
   }
 
   return (
-    <div className="mt-4">
-      <button type="button" disabled={pending || !ready} onClick={() => void accept()} className={button}>
-        {pending ? "Signing" : pendingLedger ? "Check the ledger" : account ? "Accept best bid" : "Connect wallet"}
-      </button>
+    <div className={className}>
+      <Button disabled={pending || !ready || disabled} onClick={() => void accept()}>
+        {pending ? "Signing" : pendingLedger ? "Check the ledger" : disabled || account ? label : "Connect wallet"}
+      </Button>
       {detail ? <p className="mt-2 text-sm text-neutral-700">{detail}</p> : null}
     </div>
   )
@@ -356,11 +379,19 @@ export function BidSigner({
   canSign,
   offerId,
   onChanged,
+  amount,
+  layout = "dialog",
+  className = "mt-4",
+  onInteract,
 }: {
   invitationId: string
   canSign: boolean
   offerId: string | null
   onChanged?: () => void
+  amount?: number | null
+  layout?: "dialog" | "card"
+  className?: string
+  onInteract?: () => void
 }) {
   const { account } = useWallet()
   const { open, ready } = useWalletModal()
@@ -377,7 +408,11 @@ export function BidSigner({
         await open()
         return
       }
-      const prepared = await startBid(invitationId)
+      if (amount === null) {
+        setDetail("Enter an RLUSD amount.")
+        return
+      }
+      const prepared = amount === undefined ? await startBid(invitationId) : await startBid(invitationId, amount)
       if ("error" in prepared && typeof prepared.error === "string") {
         setDetail(prepared.error)
         return
@@ -415,6 +450,7 @@ export function BidSigner({
       })
       setDetail("Signing bid. Progress is in the toast.")
       onChanged?.()
+      onInteract?.()
     } catch (error) {
       setDetail(walletMessage(error))
     } finally {
@@ -458,6 +494,7 @@ export function BidSigner({
         })
         setDetail("Cancelling bid. Progress is in the toast.")
         onChanged?.()
+        onInteract?.()
         return
       }
       const saved = kind === "decline" ? await declineInvite(invitationId) : await ignoreInvite(invitationId)
@@ -471,25 +508,99 @@ export function BidSigner({
     }
   }
 
+  async function replaceBid() {
+    if (!offerId) return
+    if (amount === null || amount === undefined) {
+      setDetail("Enter an RLUSD amount.")
+      return
+    }
+    setPending(true)
+    setDetail("")
+    try {
+      if (!account) {
+        await open()
+        return
+      }
+      const prepared = await startPull(offerId)
+      if ("error" in prepared && typeof prepared.error === "string") {
+        setDetail(prepared.error)
+        return
+      }
+      if (!("transaction" in prepared)) return
+      const cancelOfferId = offerId
+      let readyToReplace = false
+      trackSigningProcess({
+        title: "Change bid",
+        sign: signAccount(sign, prepared.transaction as object).then(toPayload),
+        afterSign: async (payload) => {
+          const saved = await submitCancellation(cancelOfferId, payload)
+          if ("error" in saved && saved.error) return { hashes: [], done: { error: saved.error } }
+          const hashes =
+            hashesOf(saved).length > 0
+              ? hashesOf(saved)
+              : [canonicalHash(payload.hash ?? "")].filter((hash): hash is string => Boolean(hash))
+          if ("pending" in saved && saved.pending) {
+            return { hashes, lastLedger: lastLedgerOf(saved), detail: detailOf(saved) || "Cancelling the previous bid." }
+          }
+          readyToReplace = true
+          return { hashes, done: { message: detailOf(saved) || "The previous bid is cancelled." } }
+        },
+        settle: async () => {
+          const saved = await finishCancellation(cancelOfferId)
+          const pending = "pending" in saved && saved.pending === true
+          if (!("error" in saved && saved.error) && !pending) readyToReplace = true
+          return saved
+        },
+        onDone: () => {
+          if (readyToReplace) void signBid()
+        },
+      })
+      setDetail("Replacing the bid. Progress is in the toast.")
+      onChanged?.()
+      onInteract?.()
+    } catch (error) {
+      setDetail(walletMessage(error))
+    } finally {
+      setPending(false)
+    }
+  }
+
+  const bidLabel = pending ? "Signing" : !account ? "Connect wallet" : layout === "card" ? "Bid" : "Sign bid"
+
   return (
-    <div className="mt-4 flex flex-wrap gap-2">
-      {canSign ? (
-        <button type="button" disabled={pending || !ready} onClick={() => void signBid()} className={button}>
-          {pending ? "Signing" : account ? "Sign bid" : "Connect wallet"}
-        </button>
-      ) : null}
-      {offerId ? (
-        <button type="button" disabled={pending || !ready} onClick={() => void respond("pull")} className={quiet}>
-          Cancel bid
-        </button>
+    <div className={`${className} flex flex-wrap gap-2`}>
+      {layout === "card" && offerId ? (
+        <>
+          <Button disabled={pending || !ready} onClick={() => void replaceBid()}>
+            {pending ? "Signing" : "Change bid"}
+          </Button>
+          <Button variant="quiet" disabled={pending || !ready} onClick={() => void respond("pull")}>
+            Retract
+          </Button>
+        </>
       ) : (
         <>
-          <button type="button" disabled={pending} onClick={() => void respond("decline")} className={quiet}>
-            Decline
-          </button>
-          <button type="button" disabled={pending} onClick={() => void respond("ignore")} className={quiet}>
-            Ignore
-          </button>
+          {canSign ? (
+            <Button disabled={pending || !ready} onClick={() => void signBid()}>
+              {bidLabel}
+            </Button>
+          ) : null}
+          {offerId ? (
+            <Button variant="quiet" disabled={pending || !ready} onClick={() => void respond("pull")}>
+              Cancel bid
+            </Button>
+          ) : (
+            <>
+              <Button variant="quiet" disabled={pending} onClick={() => void respond("decline")}>
+                Decline
+              </Button>
+              {layout === "dialog" ? (
+                <Button variant="quiet" disabled={pending} onClick={() => void respond("ignore")}>
+                  Ignore
+                </Button>
+              ) : null}
+            </>
+          )}
         </>
       )}
       {detail ? <p className="w-full text-sm text-neutral-700">{detail}</p> : null}
@@ -514,5 +625,5 @@ export function AuctionCountdown({ deadline }: { deadline: string }) {
     const timer = setInterval(tick, 30_000)
     return () => clearInterval(timer)
   }, [deadline])
-  return <p className="mt-2 text-3xl font-semibold tabular-nums">{label}</p>
+  return <span className="tabular-nums">{label}</span>
 }

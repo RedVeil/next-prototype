@@ -39,8 +39,10 @@ const STORAGE_KEY = "process-watches"
 let toasts: ProcessToast[] = []
 let socketUrl = ""
 const listeners = new Set<() => void>()
+const settledListeners = new Set<() => void>()
 const refreshed = new Set<string>()
 const settles = new Map<string, () => Promise<SettleResult>>()
+let settledTick = 0
 
 function emit() {
   for (const listener of listeners) listener()
@@ -58,8 +60,40 @@ function getToasts() {
 }
 
 function patchToast(id: string, patch: Partial<ProcessToast>) {
-  toasts = toasts.map((toast) => (toast.id === id ? { ...toast, ...patch } : toast))
+  let settled = false
+  toasts = toasts.map((toast) => {
+    if (toast.id !== id) return toast
+    const next = { ...toast, ...patch }
+    // Completed and failed are the points where the saved auction status can differ from the last fetch.
+    if ((next.status === "completed" || next.status === "failed") && next.status !== toast.status) settled = true
+    return next
+  })
   emit()
+  if (settled) markSettled()
+}
+
+function markSettled() {
+  settledTick += 1
+  for (const listener of settledListeners) listener()
+}
+
+function subscribeSettled(listener: () => void) {
+  settledListeners.add(listener)
+  return () => {
+    settledListeners.delete(listener)
+  }
+}
+
+function getSettled() {
+  return settledTick
+}
+
+function getServerSettled() {
+  return 0
+}
+
+export function useProcessSettled() {
+  return useSyncExternalStore(subscribeSettled, getSettled, getServerSettled)
 }
 
 function signFailure(error: unknown) {

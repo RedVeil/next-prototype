@@ -86,7 +86,7 @@ function shareLabel(value: number) {
 function priceDetail(face: number, currency: string, apr: number, days: number, due: string) {
   const discount = priceAmount(face, apr, days)
   const offer = face - discount
-  return `${money(face)} ${currency} face × ${apyLabel(apr)} target APY × ${days} days until ${due} ÷ 365. Offer ${money(offer)} ${currency}. Discount ${money(discount)} ${currency} (${shareLabel(discountPercent(face, discount))}).`
+  return `${money(face)} ${currency} face value × ${apyLabel(apr)} target APY × ${days} days until ${due} ÷ 365. Offer ${money(offer)} ${currency}. Discount ${money(discount)} ${currency} (${shareLabel(discountPercent(face, discount))}).`
 }
 
 export function earlierSaleCooldownMinutes() {
@@ -167,11 +167,11 @@ function checksFor(
 
   const facePass = invoice.faceValue >= bucket.faceMin && invoice.faceValue <= bucket.faceMax
   checks.push({
-    name: "Face",
+    name: "Face value",
     pass: facePass,
     detail: facePass
-      ? `Face ${money(invoice.faceValue)} ${invoice.currency} is inside ${money(bucket.faceMin)}–${money(bucket.faceMax)}.`
-      : `Face ${money(invoice.faceValue)} ${invoice.currency} is outside ${money(bucket.faceMin)}–${money(bucket.faceMax)}.`,
+      ? `Face value ${money(invoice.faceValue)} ${invoice.currency} is inside ${money(bucket.faceMin)}–${money(bucket.faceMax)}.`
+      : `Face value ${money(invoice.faceValue)} ${invoice.currency} is outside ${money(bucket.faceMin)}–${money(bucket.faceMax)}.`,
   })
 
   if (bucket.tenorMin === null && bucket.tenorMax === null) {
@@ -205,7 +205,7 @@ function checksFor(
       pass: Boolean(shared),
       detail: shared
         ? `Seller shares ${shared}.`
-        : `Seller industries are ${listed(invoice.sellerIndustries)}. Bucket wants ${listed(bucket.industries)}.`,
+        : `Seller industries are ${listed(invoice.sellerIndustries)}. Mandate wants ${listed(bucket.industries)}.`,
     })
   }
 
@@ -218,7 +218,7 @@ function checksFor(
         ? "Any."
         : country
           ? `Seller country ${invoice.sellerCountry} is selected.`
-          : `Seller country is ${invoice.sellerCountry || "blank"}. Bucket wants ${listed(bucket.countries)}.`,
+          : `Seller country is ${invoice.sellerCountry || "blank"}. Mandate wants ${listed(bucket.countries)}.`,
   })
 
   const currency = selected(bucket.currencies, invoice.currency)
@@ -230,7 +230,7 @@ function checksFor(
         ? "Any."
         : currency
           ? `Currency ${invoice.currency} is selected.`
-          : `Currency is ${invoice.currency}. Bucket wants ${listed(bucket.currencies)}.`,
+          : `Currency is ${invoice.currency}. Mandate wants ${listed(bucket.currencies)}.`,
   })
 
   const converted = invoiceUsd(invoice.faceValue, invoice.currency, rate)
@@ -303,4 +303,23 @@ export function listEligibleBuckets(input: {
     })
   }
   return eligible
+}
+
+export function lowestAprPerInvestor(buckets: EligibleBucket[]) {
+  const chosen = new Map<string, EligibleBucket>()
+  for (const bucket of buckets) {
+    const current = chosen.get(bucket.organisationId)
+    const cheaper = current !== undefined && bucket.apr < current.apr
+    const sameAprEarlierId = current !== undefined && bucket.apr === current.apr && bucket.bucketId < current.bucketId
+    if (!current || cheaper || sameAprEarlierId) chosen.set(bucket.organisationId, bucket)
+  }
+  const seen = new Set<string>()
+  const invitations: EligibleBucket[] = []
+  for (const bucket of buckets) {
+    if (seen.has(bucket.organisationId)) continue
+    seen.add(bucket.organisationId)
+    const winner = chosen.get(bucket.organisationId)
+    if (winner) invitations.push(winner)
+  }
+  return invitations
 }

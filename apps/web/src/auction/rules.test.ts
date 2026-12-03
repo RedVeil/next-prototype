@@ -15,8 +15,10 @@ import {
 import {
   bidIsFunded,
   chooseNextBid,
+  chosenBid,
   compareBids,
   discountCents,
+  proceedsCentsFromRlusd,
   quoteInvoice,
   rankBids,
   rlusdCentsFromProceeds,
@@ -33,6 +35,21 @@ function halfUpDiscount() {
   assert.equal(priced.proceedsCents, 100_000 - 986)
   assert.equal(priced.rlusdCents, rlusdCentsFromProceeds(priced.proceedsCents, 0.2))
   assert.equal(priced.rlusdText, "198.03")
+}
+
+function chosenAmount() {
+  const base = { face: 1000, apr: 0.12, days: 30, rate: 0.2, currency: "BRL" }
+  const empty = chosenBid({ ...base, rlusd: null })
+  assert.equal("error" in empty && empty.error, "Enter an RLUSD amount.")
+  assert.deepEqual(chosenBid(base), quoteInvoice(base))
+  const above = chosenBid({ ...base, rlusd: 200.01 })
+  assert.equal("error" in above && above.error, "The bid is larger than the invoice face value.")
+  const edited = chosenBid({ ...base, rlusd: 100 })
+  assert.equal("error" in edited, false)
+  if ("error" in edited) return
+  assert.equal(edited.rlusdCents, 10_000)
+  assert.equal(edited.proceedsCents, proceedsCentsFromRlusd(10_000, 0.2, "BRL"))
+  assert.equal(edited.proceedsCents, 50_000)
 }
 
 function ranking() {
@@ -419,6 +436,7 @@ function standingOffers() {
 }
 
 halfUpDiscount()
+chosenAmount()
 ranking()
 signatures()
 standingOffers()

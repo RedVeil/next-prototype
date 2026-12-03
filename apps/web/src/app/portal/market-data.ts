@@ -1,41 +1,28 @@
 import { loadUsdRate } from "@/app/match/rate"
-import { featureChoicesByBucket, loadBucketFeatureLinks } from "@/lib/bucket-features"
 import { createServiceClient } from "@/lib/supabase/service"
 import {
   activeSelection,
   companySelection,
   constraint,
-  featureSelection,
-  type FeatureChoice,
   type MarketFilter,
   type MarketQuery,
 } from "./market-query"
+import { accumulatedBook, type CompanyStatsInvoice, type CompanyStatsLine, type RoleBook } from "./company-stats"
 import {
-  bucketOverlaps,
+  buildMarketSlice,
   invoiceMatches,
   invoiceStats,
-  organisationMatches,
-  productTotals,
-  dueByDay,
-  faceByRisk,
-  remainingCapacity,
-  soldBooks,
-  tenorDays,
-  type CapacityLevel,
+  OPEN_AUCTION,
+  type CompanyRank,
+  type HistoryBook,
   type InvoiceStats,
-  type MarketBucket,
   type MarketInvoice,
   type MarketOrganisation,
-  type ProductTotal,
-  type RiskBar,
-  type SoldDay,
+  type OpenBook,
+  type DecisionStats,
+  type RiskBin,
+  type RoleSeries,
 } from "./market-stats"
-
-export type MarketBucketRow = {
-  id: string
-  apr: number
-  remainingUsd: number | null
-}
 
 export type MarketCompanyOption = {
   id: string
@@ -52,44 +39,15 @@ export type MarketData = {
   checkedCurrencies: string[]
   checkedIndustries: string[]
   checkedCompanies: string[]
-  features: { id: string; name: string }[]
-  featureChoices: FeatureChoice[]
-  companies: MarketOrganisation[]
   invoices: InvoiceStats
-  dueDays: SoldDay[]
-  riskBars: RiskBar[]
-  skippedDue: number
-  soldDays: SoldDay[]
-  soldLevels: CapacityLevel[]
-  skippedSales: number
-  buckets: MarketBucketRow[]
-  capacityUsd: number | null
-  unpricedBuckets: number
-  usdRate: number | null
-}
-
-export type CompanyInvoiceRow = {
-  id: string
-  documentId: string
-  counterparty: string
-  faceValue: number
-  currency: string
-  riskScore: number
-  tenorDays: number | null
-  dueDate: string
-  repaid: boolean
-}
-
-export type CompanyRole = {
-  stats: InvoiceStats
-  invoices: CompanyInvoiceRow[]
-  products: ProductTotal[]
-}
-
-export type CompanyProfile = {
-  organisation: MarketOrganisation
-  seller: CompanyRole
-  obligor: CompanyRole
+  decision: DecisionStats
+  open: OpenBook
+  history: HistoryBook
+  riskBins: RiskBin[]
+  charts: RoleBook
+  companies: CompanyRank[]
+  sellerSeries: RoleSeries[]
+  obligorSeries: RoleSeries[]
   usdRate: number | null
 }
 
@@ -102,10 +60,6 @@ function optionalNum(value: unknown) {
   if (value === null || value === undefined || value === "") return null
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : null
-}
-
-function textList(value: unknown) {
-  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : []
 }
 
 function dateOnly(value: unknown) {
@@ -124,14 +78,15 @@ type Loaded = {
   sellerIds: Set<string>
   industryNames: string[]
   invoices: MarketInvoice[]
-  buckets: MarketBucket[]
-  portfolios: Map<string, number>
-  features: { id: string; name: string }[]
+  statsInvoices: CompanyStatsInvoice[]
+  lines: CompanyStatsLine[]
+  bucketApr: Map<string, number>
+  openAuctionIds: Set<string>
 }
 
 async function loadRows(): Promise<Loaded> {
   const supabase = createServiceClient()
-  const [organisations, industries, links, currencies, members, roles, invoices, buckets, snapshots, featureRows, featureLinks] =
+  const [organisations, industries, links, currencies, members, roles, invoices, buckets, rounds, lines] =
     await Promise.all([
     supabase.from("organisations").select("id, legal_name, company_id, country, description, risk_score"),
     supabase.from("industries").select("id, name"),
@@ -142,22 +97,14 @@ async function loadRows(): Promise<Loaded> {
     supabase
       .from("organisation_invoices")
       .select(
-        "id, document_id, seller_organisation_id, obligor_organisation_id, face_value, currency, risk_score, origination_date, due_date, repaid, sold_price, sold_date, buyer_bucket_id",
+        "id, document_id, seller_organisation_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, created_at, repaid, repaid_date, repayment_amount, sold_price, sold_date, buyer_bucket_id",
       ),
-    supabase
-      .from("organisation_buckets")
-      .select(
-        "id, organisation_id, name, status, risk_low, risk_high, industries, countries, currencies, apr, exposure_kind, exposure_limit_usd, exposure_limit_percent, exposure_used_usd",
-      ),
-    supabase
-      .from("organisation_portfolio_snapshots")
-      .select("organisation_id, captured_at, portfolio_rlusd")
-      .order("captured_at", { ascending: false }),
-    supabase.from("bucket_features").select("id, name").order("name"),
-    loadBucketFeatureLinks(supabase),
+    supabase.from("organisation_buckets").select("id, apr"),
+    supabase.from("auction_rounds").select("invoice_id, status").in("status", [...OPEN_AUCTION]),
+    supabase.from("organisation_invoice_lines").select("invoice_id, product, unit, amount"),
   ])
 
-  const failed = [organisations, industries, links, currencies, members, roles, invoices, buckets, snapshots, featureRows].find(
+  const failed = [organisations, industries, links, currencies, members, roles, invoices, buckets, rounds, lines].find(
     (result) => result.error,
   )
   if (failed?.error) throw new Error(failed.error.message)
@@ -205,33 +152,33 @@ async function loadRows(): Promise<Loaded> {
     soldDate: dateOnly(row.sold_date) || null,
     buyerBucketId: (row.buyer_bucket_id as string | null) ?? null,
   }))
-
-  const featureChoices = featureChoicesByBucket(featureLinks)
-
-  const bucketRows: MarketBucket[] = (buckets.data ?? []).map((row) => ({
+  const statsInvoices: CompanyStatsInvoice[] = (invoices.data ?? []).map((row) => ({
     id: row.id as string,
-    organisationId: row.organisation_id as string,
-    name: row.name as string,
-    status: row.status as string,
-    riskLow: num(row.risk_low),
-    riskHigh: num(row.risk_high),
-    industries: textList(row.industries),
-    countries: textList(row.countries),
-    currencies: textList(row.currencies),
-    featureChoices: featureChoices.get(row.id as string) ?? [],
-    apr: num(row.apr),
-    exposureKind: row.exposure_kind as string,
-    exposureLimitUsd: optionalNum(row.exposure_limit_usd),
-    exposureLimitPercent: optionalNum(row.exposure_limit_percent),
-    exposureUsedUsd: num(row.exposure_used_usd),
+    sellerId: row.seller_organisation_id as string,
+    obligorId: row.obligor_organisation_id as string,
+    buyerOrganisationId: typeof row.buyer_organisation_id === "string" ? row.buyer_organisation_id : null,
+    faceValue: num(row.face_value),
+    currency: String(row.currency ?? ""),
+    riskScore: num(row.risk_score),
+    originationDate: dateOnly(row.origination_date),
+    dueDate: dateOnly(row.due_date),
+    createdAt: dateOnly(row.created_at),
+    soldPrice: optionalNum(row.sold_price),
+    soldDate: dateOnly(row.sold_date) || null,
+    repaid: Boolean(row.repaid),
+    repaidDate: dateOnly(row.repaid_date) || null,
+    repaymentAmount: num(row.repayment_amount),
+    buyerBucketId: typeof row.buyer_bucket_id === "string" ? row.buyer_bucket_id : null,
+  }))
+  const lineRows: CompanyStatsLine[] = (lines.data ?? []).map((row) => ({
+    invoiceId: String(row.invoice_id),
+    product: String(row.product ?? ""),
+    unit: String(row.unit ?? ""),
+    amount: num(row.amount),
   }))
 
-  const portfolios = new Map<string, number>()
-  for (const row of snapshots.data ?? []) {
-    const id = row.organisation_id as string
-    if (portfolios.has(id)) continue
-    portfolios.set(id, num(row.portfolio_rlusd))
-  }
+  const bucketApr = new Map<string, number>()
+  for (const row of buckets.data ?? []) bucketApr.set(row.id as string, num(row.apr))
 
   const investorMembers = new Set<string>()
   const sellerMembers = new Set<string>()
@@ -247,33 +194,23 @@ async function loadRows(): Promise<Loaded> {
     if (sellerMembers.has(member.id as string)) sellerIds.add(organisationId)
   }
 
+  const openAuctionIds = new Set<string>()
+  for (const row of rounds.data ?? []) {
+    const invoiceId = String(row.invoice_id ?? "")
+    if (invoiceId && OPEN_AUCTION.has(String(row.status ?? ""))) openAuctionIds.add(invoiceId)
+  }
+
   return {
     organisations: organisationRows,
     investorIds,
     sellerIds,
     industryNames: sortedUnique((industries.data ?? []).map((row) => String(row.name))),
     invoices: invoiceRows,
-    buckets: bucketRows,
-    portfolios,
-    features: (featureRows.data ?? []).map((row) => ({ id: row.id as string, name: row.name as string })),
+    statsInvoices,
+    lines: lineRows,
+    bucketApr,
+    openAuctionIds,
   }
-}
-
-async function loadLines(invoiceIds: string[]) {
-  const lines = new Map<string, { product: string; unit: string; amount: number }[]>()
-  if (invoiceIds.length === 0) return lines
-  const supabase = createServiceClient()
-  const lineResult = await supabase
-    .from("organisation_invoice_lines")
-    .select("invoice_id, product, amount, unit")
-    .in("invoice_id", invoiceIds)
-  if (lineResult.error) throw new Error(lineResult.error.message)
-  for (const row of lineResult.data ?? []) {
-    const list = lines.get(row.invoice_id as string) ?? []
-    list.push({ product: String(row.product), unit: String(row.unit), amount: num(row.amount) })
-    lines.set(row.invoice_id as string, list)
-  }
-  return lines
 }
 
 function invoiceCurrencies(invoices: MarketInvoice[]) {
@@ -290,14 +227,13 @@ function marketFilter(
   currencies: string[],
   industries: string[],
   companies: string[],
-  features: FeatureChoice[],
 ): MarketFilter {
   return {
     regions: constraint(regions, activeSelection(query.applied, regions, query.regions)),
     currencies: constraint(currencies, activeSelection(query.applied, currencies, query.currencies)),
     industries: constraint(industries, activeSelection(query.applied, industries, query.industries)),
     companies: constraint(companies, companySelection(query.companyScope, companies, query.companies)),
-    features,
+    features: [],
     riskLow: query.riskLow,
     riskHigh: query.riskHigh,
   }
@@ -311,38 +247,39 @@ export async function loadMarket(query: MarketQuery): Promise<MarketData> {
     ...invoiceCurrencies(loaded.invoices),
   ])
   const industries = loaded.industryNames
+  const partyIds = new Set(loaded.invoices.flatMap((invoice) => [invoice.sellerId, invoice.obligorId]))
   const companyOptions = loaded.organisations
-    .filter((org) => includeCompany(org.id, loaded.investorIds, loaded.sellerIds))
+    .filter((org) => partyIds.has(org.id) || includeCompany(org.id, loaded.investorIds, loaded.sellerIds))
     .map((org) => ({ id: org.id, legalName: org.legalName, companyId: org.companyId }))
     .sort((left, right) => left.legalName.localeCompare(right.legalName))
   const companyIds = companyOptions.map((company) => company.id)
-  const featureChoices = featureSelection(
-    loaded.features.map((feature) => feature.id),
-    query.features,
-  )
-  const filter = marketFilter(query, regions, currencies, industries, companyIds, featureChoices)
+  const filter = marketFilter(query, regions, currencies, industries, companyIds)
   const byId = new Map(loaded.organisations.map((org) => [org.id, org]))
   const today = new Date().toISOString().slice(0, 10)
   const matchedInvoices = loaded.invoices.filter((invoice) => invoiceMatches(invoice, byId.get(invoice.sellerId), filter))
-  const due = dueByDay(matchedInvoices, usdRate)
-  const risk = faceByRisk(matchedInvoices, usdRate)
-  const sales = soldBooks(
-    matchedInvoices,
-    new Map(loaded.buckets.map((bucket) => [bucket.id, bucket.apr])),
+  const slice = buildMarketSlice({
+    invoices: matchedInvoices,
+    orgs: loaded.organisations.map((org) => ({ id: org.id, legalName: org.legalName, riskScore: org.riskScore })),
+    openAuctionIds: loaded.openAuctionIds,
+    bucketApr: loaded.bucketApr,
+    rate: usdRate,
+    today,
+    book: query.book,
+    window: query.window,
+  })
+  const shown = new Set(slice.rows.map((row) => row.id))
+  const charts = accumulatedBook({
+    organisationId: "",
+    invoices: loaded.statsInvoices.filter((invoice) => shown.has(invoice.id)),
+    rounds: [],
+    invitations: [],
+    offers: [],
+    lines: loaded.lines.filter((line) => shown.has(line.invoiceId)),
+    bucketAprs: [...loaded.bucketApr.entries()].map(([id, apr]) => ({ id, apr })),
+    names: loaded.organisations.map((org) => ({ id: org.id, name: org.legalName })),
+    today,
     usdRate,
-  )
-  const bucketRows = loaded.buckets
-    .filter((bucket) => bucketOverlaps(bucket, filter))
-    .map((bucket) => ({
-      id: bucket.id,
-      apr: bucket.apr,
-      remainingUsd: remainingCapacity(bucket, loaded.portfolios.get(bucket.organisationId) ?? null),
-    }))
-  const priced = bucketRows.filter((bucket) => bucket.remainingUsd !== null)
-  const companies = loaded.organisations
-    .filter((org) => includeCompany(org.id, loaded.investorIds, loaded.sellerIds) && organisationMatches(org, filter))
-    .sort((left, right) => left.legalName.localeCompare(right.legalName))
-
+  })
   return {
     regions,
     currencies,
@@ -352,75 +289,15 @@ export async function loadMarket(query: MarketQuery): Promise<MarketData> {
     checkedCurrencies: activeSelection(query.applied, currencies, query.currencies),
     checkedIndustries: activeSelection(query.applied, industries, query.industries),
     checkedCompanies: companySelection(query.companyScope, companyIds, query.companies),
-    features: loaded.features,
-    featureChoices,
-    companies,
     invoices: invoiceStats(matchedInvoices, usdRate, today),
-    dueDays: due.days,
-    riskBars: risk.bars,
-    skippedDue: due.skipped,
-    soldDays: sales.days,
-    soldLevels: sales.levels,
-    skippedSales: sales.skipped,
-    buckets: bucketRows,
-    capacityUsd: priced.length === 0 ? null : priced.reduce((sum, bucket) => sum + (bucket.remainingUsd ?? 0), 0),
-    unpricedBuckets: bucketRows.length - priced.length,
+    decision: slice.decision,
+    open: slice.open,
+    history: slice.history,
+    riskBins: slice.riskBins,
+    charts,
+    companies: slice.companies,
+    sellerSeries: slice.sellerSeries,
+    obligorSeries: slice.obligorSeries,
     usdRate,
-  }
-}
-
-function roleInvoices(
-  invoices: MarketInvoice[],
-  lines: Map<string, { product: string; unit: string; amount: number }[]>,
-  names: Map<string, string>,
-  counterpartyId: (invoice: MarketInvoice) => string,
-  rate: number | null,
-  today: string,
-): CompanyRole {
-  const rows = [...invoices].sort((left, right) => right.dueDate.localeCompare(left.dueDate) || left.documentId.localeCompare(right.documentId))
-  return {
-    stats: invoiceStats(rows, rate, today),
-    invoices: rows.map((invoice) => ({
-      id: invoice.id,
-      documentId: invoice.documentId,
-      counterparty: names.get(counterpartyId(invoice)) || "Company",
-      faceValue: invoice.faceValue,
-      currency: invoice.currency,
-      riskScore: invoice.riskScore,
-      tenorDays: tenorDays(today, invoice.dueDate),
-      dueDate: invoice.dueDate,
-      repaid: invoice.repaid,
-    })),
-    products: productTotals(rows.flatMap((invoice) => lines.get(invoice.id) ?? [])),
-  }
-}
-
-export async function loadCompanyProfile(id: string): Promise<CompanyProfile | null> {
-  const [loaded, usdRate] = await Promise.all([loadRows(), loadUsdRate()])
-  const organisation = loaded.organisations.find((org) => org.id === id)
-  if (!organisation) return null
-  const names = new Map(loaded.organisations.map((org) => [org.id, org.legalName]))
-  const related = loaded.invoices.filter((invoice) => invoice.sellerId === id || invoice.obligorId === id)
-  const lines = await loadLines(related.map((invoice) => invoice.id))
-  const today = new Date().toISOString().slice(0, 10)
-  return {
-    organisation,
-    usdRate,
-    seller: roleInvoices(
-      related.filter((invoice) => invoice.sellerId === id),
-      lines,
-      names,
-      (invoice) => invoice.obligorId,
-      usdRate,
-      today,
-    ),
-    obligor: roleInvoices(
-      related.filter((invoice) => invoice.obligorId === id),
-      lines,
-      names,
-      (invoice) => invoice.sellerId,
-      usdRate,
-      today,
-    ),
   }
 }

@@ -46,7 +46,7 @@ export function cents(amount: number) {
 }
 
 export function discountCents(faceCents: number, apr: number, days: number) {
-  if (!Number.isInteger(faceCents) || faceCents < 0) throw new Error("Face cents must be a whole number.")
+  if (!Number.isInteger(faceCents) || faceCents < 0) throw new Error("Face value cents must be a whole number.")
   if (!Number.isFinite(apr) || apr < 0) throw new Error("APR must be zero or greater.")
   if (!Number.isInteger(days) || days < 0) throw new Error("Days must be a whole number.")
   const numerator = BigInt(faceCents) * scaled(apr) * BigInt(days)
@@ -60,6 +60,58 @@ export function rlusdCentsFromProceeds(proceedsCents: number, rate: number) {
   return Number(halfUp(BigInt(proceedsCents) * scaled(rate), SCALE))
 }
 
+export function proceedsCentsFromRlusd(rlusdCents: number, rate: number, currency: string) {
+  if (!Number.isInteger(rlusdCents) || rlusdCents < 0) throw new Error("RLUSD cents must be a whole number.")
+  const code = currency.trim().toUpperCase()
+  if (code === "USD" || code === "RLUSD") return rlusdCents
+  if (code !== "BRL") throw new Error(`${currency} is not converted. Only BRL, USD, and RLUSD are.`)
+  if (!Number.isFinite(rate) || rate <= 0) throw new Error("The FX rate must be greater than zero.")
+  return Number(halfUp(BigInt(rlusdCents) * SCALE, scaled(rate)))
+}
+
+export function faceCapCents(face: number, rate: number, currency: string) {
+  const faceCents = cents(face)
+  const code = currency.trim().toUpperCase()
+  if (code === "BRL") return rlusdCentsFromProceeds(faceCents, rate)
+  if (code === "USD" || code === "RLUSD") return faceCents
+  throw new Error(`${currency} is not converted. Only BRL, USD, and RLUSD are.`)
+}
+
+export function chosenBid(input: {
+  face: number
+  apr: number
+  days: number
+  rate: number
+  currency: string
+  rlusd?: number | null
+}): PricedInvoice | { error: string } {
+  const mandate = quoteInvoice(input)
+  if (input.rlusd === undefined) return mandate
+  if (input.rlusd === null || !Number.isFinite(input.rlusd) || input.rlusd <= 0) return { error: "Enter an RLUSD amount." }
+  const chosenCents = cents(input.rlusd)
+  if (chosenCents <= 0) return { error: "Enter an RLUSD amount." }
+  if (chosenCents > faceCapCents(input.face, input.rate, input.currency)) {
+    return { error: "The bid is larger than the invoice face value." }
+  }
+  if (chosenCents === mandate.rlusdCents) return mandate
+  const faceCents = cents(input.face)
+  const converted = proceedsCentsFromRlusd(chosenCents, input.rate, input.currency)
+  const proceedsCents = converted > faceCents ? faceCents : converted
+  const discount = faceCents - proceedsCents
+  const priced = {
+    faceCents,
+    discountCents: discount,
+    proceedsCents,
+    rlusdCents: chosenCents,
+    discount: discount / 100,
+    proceeds: proceedsCents / 100,
+    rlusd: chosenCents / 100,
+    rlusdText: "",
+  }
+  priced.rlusdText = rlusdValue(priced.rlusd)
+  return priced
+}
+
 export function quoteInvoice(input: {
   face: number
   apr: number
@@ -70,7 +122,7 @@ export function quoteInvoice(input: {
   const faceCents = cents(input.face)
   const discount = discountCents(faceCents, input.apr, input.days)
   const proceeds = faceCents - discount
-  if (proceeds < 0) throw new Error("The discount is larger than the face.")
+  if (proceeds < 0) throw new Error("The discount is larger than the face value.")
   const code = input.currency.trim().toUpperCase()
   const rlusd =
     code === "BRL"

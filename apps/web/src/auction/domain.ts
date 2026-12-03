@@ -1,7 +1,8 @@
 import { isValidClassicAddress } from "xrpl"
 import { loadCatalogue } from "../app/match/load"
-import { daysUntilDue, listEligibleBuckets } from "../app/match/match"
+import { daysUntilDue, listEligibleBuckets, lowestAprPerInvestor } from "../app/match/match"
 import { frankfurterRate } from "../app/match/rate"
+import { formatGoods } from "../app/portal/format"
 import { withClient } from "../app/sandbox/ledger"
 import { actingAccount, organisationWallet } from "../ledger/organisation-account"
 import { createServiceClient } from "../lib/supabase/service"
@@ -26,7 +27,18 @@ import {
   validatedLedger,
   waitForValidation,
 } from "./ledger"
-import { auctionHours, bidIsFunded, cents, DEFAULT_AUCTION_HOURS, FX_SOURCE, quoteInvoice, rankBids, rlusdCentsFromProceeds } from "./price"
+import { notifyClosed, notifyDeclined, notifyFailed, notifyInvites, notifyOffer, notifySettlement, notifyWithdrawn } from "../notify/auction"
+import {
+  auctionHours,
+  bidIsFunded,
+  cents,
+  chosenBid,
+  DEFAULT_AUCTION_HOURS,
+  FX_SOURCE,
+  quoteInvoice,
+  rankBids,
+  rlusdCentsFromProceeds,
+} from "./price"
 import {
   attachBatchSigner,
   AUCTION_TICKET_COUNT,
@@ -55,6 +67,11 @@ function fail(error: unknown, fallback: string) {
 function asNumber(value: unknown) {
   const parsed = Number(value)
   return Number.isFinite(parsed) ? parsed : 0
+}
+
+function dateOnly(value: unknown) {
+  const date = String(value ?? "").slice(0, 10)
+  return /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null
 }
 
 function today() {
@@ -185,7 +202,7 @@ export async function openRound(organisationId: string, identityId: string, invo
     const { eligible } = await eligibleFor(invoiceId, organisationId)
     const ignored = await ignoredInvestors(supabase, invoiceId)
     const invited = eligible.filter((bucket) => !ignored.has(bucket.organisationId))
-    if (invited.length === 0) return { error: "No eligible bucket can be invited." }
+    if (invited.length === 0) return { error: "No eligible mandate can be invited." }
     const bucketIds = invited.map((bucket) => bucket.bucketId)
 
     const prepared = await withClient(async (client) => {
@@ -444,15 +461,15 @@ export async function recordSetup(organisationId: string, identityId: string | n
     const { eligible, invoice } = await eligibleFor(String(round.invoice_id), organisationId)
     const ignored = await ignoredInvestors(supabase, String(round.invoice_id))
     const wanted = new Set(stored.bucketIds ?? [])
-    const invitations = eligible.filter(
-      (bucket) => wanted.has(bucket.bucketId) && !ignored.has(bucket.organisationId),
+    const invitations = lowestAprPerInvestor(
+      eligible.filter((bucket) => wanted.has(bucket.bucketId) && !ignored.has(bucket.organisationId)),
     )
     if (invitations.length === 0) {
       await supabase
         .from("auction_rounds")
-        .update({ status: "failed", failure_reason: "No eligible bucket remained.", updated_at: stamp() })
+        .update({ status: "failed", failure_reason: "No eligible mandate remained.", updated_at: stamp() })
         .eq("id", roundId)
-      return { error: "No eligible bucket remained." }
+      return { error: "No eligible mandate remained." }
     }
     const invitationRows = invitations.map((bucket) => ({
       round_id: roundId,
@@ -470,7 +487,7 @@ export async function recordSetup(organisationId: string, identityId: string | n
         invoice_id: round.invoice_id,
         round_id: roundId,
         invitation_id: invitation.id,
-        body: `${invoice.documentId} matches ${bucket?.label ?? "a bucket"}.`,
+        body: `${invoice.documentId} matches ${bucket?.label ?? "a mandate"}.`,
       }
     })
     if (notices.length > 0) {
@@ -482,7 +499,24 @@ export async function recordSetup(organisationId: string, identityId: string | n
       .update({ status: "open", updated_at: stamp() })
       .eq("id", roundId)
       .eq("status", "setup_pending")
+      .select("id")
     if (opened.error) return { error: opened.error.message }
+    if (opened.data?.length) {
+      const createdInvites = created.data ?? []
+      const invites = createdInvites.length
+        ? createdInvites.map((invitation) => {
+            const bucket = invitations.find((item) => item.bucketId === invitation.bucket_id)
+            return {
+              organisationId: String(invitation.investor_organisation_id),
+              mandate: bucket?.label ?? "a mandate",
+            }
+          })
+        : invitations.map((bucket) => ({
+            organisationId: bucket.organisationId,
+            mandate: bucket.label ?? "a mandate",
+          }))
+      await notifyInvites(invoice.documentId, invites)
+    }
     return { message: `Auction open. ${invitations.length} invitations sent.` }
   } catch (error) {
     return { error: fail(error, "The auction setup could not be recorded.") }
@@ -522,7 +556,7 @@ type PreparedBid = {
   investorSequence: number
 }
 
-export async function prepareBid(organisationId: string, identityId: string, invitationId: string) {
+export async function prepareBid(organisationId: string, identityId: string, invitationId: string, rlusd?: number | null) {
   try {
     const supabase = createServiceClient()
     const invitation = await investorInvitation(supabase, organisationId, invitationId)
@@ -552,13 +586,15 @@ export async function prepareBid(organisationId: string, identityId: string, inv
     if (days === null || days < 0) return { error: "This invoice can no longer be priced." }
     const currency = String(invoice.data?.currency ?? "")
     const rate = currency.trim().toUpperCase() === "BRL" ? await frankfurterRate() : 1
-    const quote = quoteInvoice({
+    const quote = chosenBid({
       face: asNumber(invoice.data?.face_value),
       apr: asNumber(bucket.data?.apr),
       days,
       rate,
       currency,
+      rlusd,
     })
+    if ("error" in quote) return quote
     const quotedAt = stamp()
     const issuanceId = String(round.issuance_id ?? "")
     if (!/^[0-9A-Fa-f]{48}$/.test(issuanceId)) return { error: "This auction has no invoice token." }
@@ -622,7 +658,7 @@ export async function prepareBid(organisationId: string, identityId: string, inv
         quotedAt,
         days,
         currency,
-        bucketName: String(bucket.data?.name ?? "Bucket"),
+        bucketName: String(bucket.data?.name ?? "Mandate"),
       },
       batch: built.tx,
       outerTicket: tickets.outerTicket,
@@ -703,6 +739,7 @@ export async function storeSignedBid(
       .from("auction_invitations")
       .update({ prepared: null, updated_at: stamp() })
       .eq("id", invitationId)
+    await notifyOffer(String(invitation.round_id), prepared.quote.rlusd)
     return {
       message: "Bid signed. The RLUSD stays in your wallet until the seller accepts.",
       offerId: inserted.data.id as string,
@@ -735,12 +772,16 @@ export async function declineInvitation(organisationId: string, invitationId: st
   try {
     const supabase = createServiceClient()
     const invitation = await investorInvitation(supabase, organisationId, invitationId)
-    const { error } = await supabase
+    const declined = await supabase
       .from("auction_invitations")
       .update({ state: "declined", updated_at: stamp() })
       .eq("id", invitation.id)
       .eq("state", "invited")
-    if (error) return { error: error.message }
+      .select("id")
+    if (declined.error) return { error: declined.error.message }
+    if (declined.data?.length) {
+      await notifyDeclined(String(invitation.round_id), String(invitation.invoice_id), organisationId)
+    }
     return { message: "Invitation declined." }
   } catch (error) {
     return { error: fail(error, "The invitation could not be declined.") }
@@ -840,7 +881,14 @@ export async function finishPull(organisationId: string, offerId: string) {
         return { message: "The cancellation is waiting for a ledger.", pending: true, ...watch }
       }
     }
-    await supabase.from("invoice_offers").update({ status: "pulled" }).eq("id", offerId).in("status", ["signed", "failed"])
+    const pulled = await supabase
+      .from("invoice_offers")
+      .update({ status: "pulled" })
+      .eq("id", offerId)
+      .in("status", ["signed", "failed"])
+      .select("id")
+    if (pulled.error) return { error: pulled.error.message }
+    if (pulled.data?.length) await notifyWithdrawn(String(offer.round_id), String(offer.invoice_id))
     return { message: "Bid cancelled. The signed payment can no longer be included.", ...watch }
   } catch (error) {
     return { error: fail(error, "The bid could not be cancelled.") }
@@ -1049,7 +1097,7 @@ function acceptanceSettleResult(round: Row): { message: string } | { error: stri
 
 function closeReady(round: Row): { error: string } | { ok: true } {
   if (round.status !== "open") return { error: "This auction is not open." }
-  if (!round.deadline || new Date(String(round.deadline)).getTime() > Date.now()) return { error: "This auction is still open." }
+  if (!round.deadline) return { error: "This auction has no deadline." }
   return { ok: true }
 }
 
@@ -1130,11 +1178,12 @@ async function finishClose(supabase: Service, round: Row) {
       if (cleared.error) return { error: cleared.error.message }
     }
   }
+  const ended = new Date(String(round.deadline)).getTime() <= Date.now()
   const updated = await supabase
     .from("auction_rounds")
     .update({
       status: "expired",
-      failure_reason: "The seller closed the expired auction.",
+      failure_reason: ended ? "The seller closed the expired auction." : "The seller closed the auction.",
       updated_at: stamp(),
     })
     .eq("id", roundId)
@@ -1142,6 +1191,7 @@ async function finishClose(supabase: Service, round: Row) {
     .select("id")
   if (updated.error) return { error: updated.error.message }
   if (!updated.data?.length) return { error: "This auction is not waiting to be closed." }
+  await notifyClosed(roundId, String(round.invoice_id), String(round.seller_organisation_id))
   return { message: "The auction is closed." }
 }
 
@@ -1399,17 +1449,24 @@ async function settleValidated(supabase: Service, order: Row, blob: string) {
       .eq("id", order.buyer_bucket_id)
   }
   await supabase.from("sale_orders").update({ status: "succeeded", failure_reason: null, updated_at: stamp() }).eq("id", order.id)
-  await supabase.from("invoice_offers").update({ status: "won" }).eq("id", order.offer_id).eq("status", "signed")
-  await supabase
+  const won = await supabase.from("invoice_offers").update({ status: "won" }).eq("id", order.offer_id).eq("status", "signed").select("id")
+  const lost = await supabase
     .from("invoice_offers")
     .update({ status: "lost" })
     .eq("round_id", offer.data?.round_id)
     .eq("status", "signed")
     .neq("id", order.offer_id)
+    .select("investor_organisation_id")
   const roundId = offer.data?.round_id as string | undefined
   if (roundId) {
     await supabase.from("auction_rounds").update({ status: "settled", updated_at: stamp() }).eq("id", roundId)
   }
+  await notifySettlement({
+    invoiceId: String(order.invoice_id),
+    sellerOrganisationId: String(order.seller_organisation_id),
+    winnerOrganisationId: won.data?.length ? String(order.buyer_organisation_id) : null,
+    loserOrganisationIds: (lost.data ?? []).map((row) => String(row.investor_organisation_id)),
+  })
 }
 
 async function failBid(supabase: Service, order: Row, reason: string, spentTicket: boolean) {
@@ -1417,7 +1474,12 @@ async function failBid(supabase: Service, order: Row, reason: string, spentTicke
   if (order.offer_id) {
     const offer = await supabase.from("invoice_offers").select("round_id").eq("id", order.offer_id).maybeSingle()
     if (spentTicket && offer.data?.round_id) {
-      await supabase.from("invoice_offers").update({ status: "failed" }).eq("round_id", offer.data.round_id).eq("status", "signed")
+      const failed = await supabase
+        .from("invoice_offers")
+        .update({ status: "failed" })
+        .eq("round_id", offer.data.round_id)
+        .eq("status", "signed")
+        .select("id")
       await supabase
         .from("auction_rounds")
         .update({
@@ -1427,6 +1489,9 @@ async function failBid(supabase: Service, order: Row, reason: string, spentTicke
         })
         .eq("id", offer.data.round_id)
         .in("status", ["accepting", "submitted", "open"])
+      if (failed.data?.length) {
+        await notifyFailed(String(order.invoice_id), String(order.seller_organisation_id), String(order.buyer_organisation_id))
+      }
       return
     }
     if (offer.data) {
@@ -1447,11 +1512,11 @@ async function failBid(supabase: Service, order: Row, reason: string, spentTicke
 
 export async function loadSellerAuction(organisationId: string, invoiceId: string) {
   const supabase = createServiceClient()
-  const [invoice, roundResult, duration] = await Promise.all([
+  const [invoice, roundResult, duration, lines, won] = await Promise.all([
     supabase
       .from("organisation_invoices")
       .select(
-        "id, document_id, seller_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, repaid, obligor:organisations!obligor_organisation_id(legal_name)",
+        "id, document_id, seller_organisation_id, buyer_organisation_id, obligor_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, sold_date, repaid, repaid_date, obligor:organisations!obligor_organisation_id(legal_name)",
       )
       .eq("id", invoiceId)
       .maybeSingle(),
@@ -1465,8 +1530,12 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
       .limit(1)
       .maybeSingle(),
     sellerDuration(supabase, organisationId).catch(() => DEFAULT_AUCTION_HOURS),
+    supabase.from("organisation_invoice_lines").select("product, amount, unit").eq("invoice_id", invoiceId),
+    supabase.from("invoice_offers").select("fx_rate").eq("invoice_id", invoiceId).eq("status", "won").limit(1),
   ])
   if (invoice.error) throw new Error(invoice.error.message)
+  if (lines.error) throw new Error(lines.error.message)
+  if (won.error) throw new Error(won.error.message)
   if (!invoice.data || invoice.data.seller_organisation_id !== organisationId) return null
   if (roundResult.error) throw new Error(roundResult.error.message)
   const round = roundResult.data
@@ -1496,11 +1565,21 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
   )
   const obligor = invoice.data.obligor as { legal_name?: unknown } | { legal_name?: unknown }[] | null
   const obligorRow = Array.isArray(obligor) ? obligor[0] : obligor
+  const customerId = String(invoice.data.obligor_organisation_id ?? "")
+  const wonRate = Number(won.data?.[0]?.fx_rate)
   return {
     invoice: {
       id: invoice.data.id as string,
       documentId: invoice.data.document_id as string,
       customer: typeof obligorRow?.legal_name === "string" ? obligorRow.legal_name : "",
+      customerId,
+      goods: formatGoods(
+        (lines.data ?? []).map((line) => ({
+          product: String(line.product ?? ""),
+          unit: String(line.unit ?? ""),
+          amount: asNumber(line.amount),
+        })),
+      ),
       face: asNumber(invoice.data.face_value),
       currency: invoice.data.currency as string,
       risk: asNumber(invoice.data.risk_score),
@@ -1508,7 +1587,10 @@ export async function loadSellerAuction(organisationId: string, invoiceId: strin
       due: String(invoice.data.due_date ?? ""),
       sold: Boolean(invoice.data.buyer_organisation_id),
       soldPrice: invoice.data.sold_price === null ? null : asNumber(invoice.data.sold_price),
+      soldDate: dateOnly(invoice.data.sold_date),
+      saleRate: Number.isFinite(wonRate) && wonRate > 0 ? wonRate : null,
       repaid: Boolean(invoice.data.repaid),
+      repaidOn: dateOnly(invoice.data.repaid_date),
     },
     duration,
     round: round
@@ -1590,8 +1672,9 @@ export async function loadInvestorInvitations(organisationId: string) {
       const offer = offerByInvitation.get(row.id as string)
       return {
         id: row.id as string,
+        invoiceId: row.invoice_id as string,
         state: row.state as string,
-        bucket: String(bucket?.name ?? "Bucket"),
+        bucket: String(bucket?.name ?? "Mandate"),
         apr: asNumber(bucket?.apr),
         documentId: String(invoice?.document_id ?? "Invoice"),
         face: asNumber(invoice?.face_value),

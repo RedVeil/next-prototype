@@ -73,7 +73,7 @@ export function LoginPanel() {
       <div className="grid w-full max-w-md gap-4 rounded-2xl border border-border bg-surface p-8">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Log in</h1>
-          <p className="mt-2 text-sm text-muted">Connect with an XRPL wallet.</p>
+          <p className="mt-2 text-sm text-muted">Connect with Xaman.</p>
         </div>
         {address ? (
           <p className="text-sm text-muted">
@@ -94,7 +94,7 @@ export function LoginPanel() {
           }}
           className="rounded-lg bg-foreground px-3 py-2 text-sm font-medium text-background disabled:opacity-60"
         >
-          {pending ? "Checking" : error ? "Try again" : "Connect with an XRPL wallet"}
+          {pending ? "Checking" : error ? "Try again" : "Connect with Xaman"}
         </button>
       </div>
     </main>

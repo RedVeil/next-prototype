@@ -38,16 +38,34 @@ export function formatDateOnly(value: string | null): string {
   return new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" }).format(date)
 }
 
+function dayCount(days: number) {
+  return Math.abs(days).toLocaleString("en-US")
+}
+
 export function formatDaysUntil(days: number | null): string {
   if (days === null) return "—"
-  if (days === 0) return "due today"
-  if (days > 0) {
-    const text = days.toLocaleString("en-US")
-    return days === 1 ? "due in 1 day" : `due in ${text} days`
-  }
+  if (days === 0) return "today"
+  const text = dayCount(days)
+  if (days > 0) return `+${text}d`
+  return `−${text}d`
+}
+
+function dueTitle(days: number) {
+  if (days >= 0) return days === 1 ? "Due in 1 day" : `Due in ${dayCount(days)} days`
   const overdue = Math.abs(days)
-  const text = overdue.toLocaleString("en-US")
-  return overdue === 1 ? "1 day overdue" : `${text} days overdue`
+  return overdue === 1 ? "1 day overdue" : `${dayCount(overdue)} days overdue`
+}
+
+function paidTitle(days: number) {
+  return days === 1 ? "Paid in 1 day" : `Paid in ${days.toLocaleString("en-US")} days`
+}
+
+export type InvoiceDurationTone = "open" | "overdue" | "paid" | "empty"
+
+export type InvoiceDuration = {
+  text: string
+  tone: InvoiceDurationTone
+  title: string
 }
 
 export function formatInvoiceDuration(input: {
@@ -56,12 +74,23 @@ export function formatInvoiceDuration(input: {
   due: string
   repaid: boolean
   repaidOn: string | null
-}): string {
-  if (!input.repaid) return formatDaysUntil(daysUntilDue(input.today, input.due))
+}): InvoiceDuration {
+  if (!input.repaid) {
+    const days = daysUntilDue(input.today, input.due)
+    if (days === null) return { text: "—", tone: "empty", title: "" }
+    return {
+      text: formatDaysUntil(days),
+      tone: days < 0 ? "overdue" : "open",
+      title: dueTitle(days),
+    }
+  }
   const days = input.repaidOn ? daysUntilDue(input.issued, input.repaidOn) : null
-  if (days === null || days < 0) return "—"
-  if (days === 1) return "paid in 1 day"
-  return `paid in ${days.toLocaleString("en-US")} days`
+  if (days === null || days < 0) return { text: "—", tone: "empty", title: "" }
+  return {
+    text: `${days.toLocaleString("en-US")}d`,
+    tone: "paid",
+    title: paidTitle(days),
+  }
 }
 
 export function formatGoods(lines: { product: string; unit: string; amount: number }[]): string {

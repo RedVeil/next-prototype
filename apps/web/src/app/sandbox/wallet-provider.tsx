@@ -1,7 +1,7 @@
 "use client"
 
 import { WalletConnector, XrplConnectProvider } from "@xrpl-commons/xrpl-connect-react"
-import { createAdapters, type WalletManagerOptions } from "xrpl-connect"
+import { XamanAdapter, type WalletManagerOptions } from "xrpl-connect"
 import { useEffect, useState, type ReactNode } from "react"
 import { openXamanSignWindow } from "@/app/portal/xaman-window"
 
@@ -33,16 +33,10 @@ export function forgetStoredWallet() {
   localStorage.removeItem("XummSdkJwt")
 }
 
-function walletConfig(
-  network: "mainnet" | "testnet" | "devnet",
-  xamanApiKey: string,
-  walletConnectProjectId: string,
-): WalletManagerOptions {
+function walletConfig(network: "mainnet" | "testnet" | "devnet", xamanApiKey: string): WalletManagerOptions {
   if (!adapters) {
-    adapters = createAdapters({
-      xaman: { ...(xamanApiKey ? { apiKey: xamanApiKey } : {}), onQRCode: openXamanSignWindow },
-      ...(walletConnectProjectId ? { walletconnect: { projectId: walletConnectProjectId } } : {}),
-    })
+    // createAdapters always constructs every packaged wallet. Only Xaman co-signs Batch v1.1.
+    adapters = [new XamanAdapter({ ...(xamanApiKey ? { apiKey: xamanApiKey } : {}), onQRCode: openXamanSignWindow })]
   }
   return {
     adapters,
@@ -63,16 +57,14 @@ function Connector() {
 export function WalletProviders({
   network,
   xamanApiKey,
-  walletConnectProjectId,
   children,
 }: {
   network: "mainnet" | "testnet" | "devnet"
   xamanApiKey: string
-  walletConnectProjectId: string
   children: ReactNode
 }) {
   return (
-    <XrplConnectProvider config={walletConfig(network, xamanApiKey, walletConnectProjectId)}>
+    <XrplConnectProvider config={walletConfig(network, xamanApiKey)}>
       {children}
       <Connector />
     </XrplConnectProvider>
