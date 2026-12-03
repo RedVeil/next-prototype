@@ -21,6 +21,8 @@ export type ProcessToast = {
   detail: string
   hashes: string[]
   retryable: boolean
+  hidden: boolean
+  expiresAt: number
 }
 
 export type SettleResult = { error?: string; message?: string; pending?: boolean }
@@ -35,6 +37,7 @@ type StoredProcess = {
 }
 
 const STORAGE_KEY = "process-watches"
+const TOAST_MS = 5000
 
 let toasts: ProcessToast[] = []
 let socketUrl = ""
@@ -59,17 +62,42 @@ function getToasts() {
   return toasts
 }
 
-function patchToast(id: string, patch: Partial<ProcessToast>) {
-  let settled = false
-  toasts = toasts.map((toast) => {
-    if (toast.id !== id) return toast
-    const next = { ...toast, ...patch }
-    // Completed and failed are the points where the saved auction status can differ from the last fetch.
-    if ((next.status === "completed" || next.status === "failed") && next.status !== toast.status) settled = true
-    return next
-  })
+function reveal(toast: ProcessToast, patch: Partial<ProcessToast> = {}) {
+  const merged = { ...toast, ...patch }
+  const stays = merged.status === "failed" || merged.status === "rejected"
+  const next: ProcessToast = {
+    ...merged,
+    hidden: false,
+    expiresAt: stays ? Number.POSITIVE_INFINITY : Date.now() + TOAST_MS,
+  }
+  // The latest stage of an action is the one on screen. An older toast for that same title is closed.
+  const rest = toasts
+    .filter((entry) => entry.id !== next.id)
+    .map((entry) => (entry.title === next.title && !entry.hidden ? { ...entry, hidden: true } : entry))
+  toasts = [...rest, next]
   emit()
-  if (settled) markSettled()
+  return next
+}
+
+function hideExpired() {
+  const now = Date.now()
+  let changed = false
+  const next = toasts.map((toast) => {
+    if (toast.hidden || toast.expiresAt > now) return toast
+    changed = true
+    return { ...toast, hidden: true }
+  })
+  if (!changed) return
+  toasts = next
+  emit()
+}
+
+function patchToast(id: string, patch: Partial<ProcessToast>) {
+  const toast = toasts.find((entry) => entry.id === id)
+  if (!toast) return
+  const next = reveal(toast, patch)
+  // Completed and failed are the points where the saved auction status can differ from the last fetch.
+  if ((next.status === "completed" || next.status === "failed") && next.status !== toast.status) markSettled()
 }
 
 function markSettled() {
@@ -262,32 +290,30 @@ export function trackProcess(input: {
   const hashes = normalizeHashes(input.hashes)
   if (hashes.length === 0) {
     const id = crypto.randomUUID()
-    toasts = [
-      ...toasts,
-      {
-        id,
-        title: input.title,
-        status: "rejected",
-        detail: "No transaction hashes were returned.",
-        hashes: [],
-        retryable: false,
-      },
-    ]
-    emit()
+    reveal({
+      id,
+      title: input.title,
+      status: "rejected",
+      detail: "No transaction hashes were returned.",
+      hashes: [],
+      retryable: false,
+      hidden: true,
+      expiresAt: 0,
+    })
     input.onDone?.()
     return id
   }
   const id = crypto.randomUUID()
-  const toast: ProcessToast = {
+  const toast: ProcessToast = reveal({
     id,
     title: input.title,
     status: "submitted",
     detail: input.detail || "Submitted. Watching the ledger.",
     hashes,
     retryable: false,
-  }
-  toasts = [...toasts, toast]
-  emit()
+    hidden: true,
+    expiresAt: 0,
+  })
   void followProcess(toast, hashes, input.lastLedger ?? null, input.settle, "accepted").finally(() => input.onDone?.())
   return id
 }
@@ -305,16 +331,16 @@ export function trackSigningProcess<T>(input: {
   onDone?: () => void
 }) {
   const id = crypto.randomUUID()
-  const toast: ProcessToast = {
+  const toast: ProcessToast = reveal({
     id,
     title: input.title,
     status: "signing",
     detail: "Waiting for you to sign.",
     hashes: [],
     retryable: false,
-  }
-  toasts = [...toasts, toast]
-  emit()
+    hidden: true,
+    expiresAt: 0,
+  })
   void (async () => {
     try {
       const signed = await input.sign
@@ -394,21 +420,21 @@ function resumeStored() {
     const settle = settles.get(process.id)
     if (!settle) continue
     const existing = toasts.find((toast) => toast.id === process.id)
-    const toast: ProcessToast = existing ?? {
-      id: process.id,
-      title: process.title,
-      status: process.status,
-      hashes: process.hashes,
-      detail:
-        process.status === "included"
-          ? "Included in a validated ledger. Updating the app."
-          : "Submitted. Waiting for a validated ledger.",
-      retryable: false,
-    }
-    if (!existing) {
-      toasts = [...toasts, toast]
-      emit()
-    }
+    const toast: ProcessToast = existing
+      ? reveal(existing)
+      : reveal({
+          id: process.id,
+          title: process.title,
+          status: process.status,
+          hashes: process.hashes,
+          detail:
+            process.status === "included"
+              ? "Included in a validated ledger. Updating the app."
+              : "Submitted. Waiting for a validated ledger.",
+          retryable: false,
+          hidden: true,
+          expiresAt: 0,
+        })
     void followProcess(toast, process.hashes, process.lastLedger, settle, process.status)
   }
 }
@@ -448,37 +474,48 @@ export function ProcessTracker({ socketUrl: nextSocketUrl, children }: { socketU
     if (completed) router.refresh()
   }, [current, router])
 
+  useEffect(() => {
+    const now = Date.now()
+    const waiting = current.filter((toast) => !toast.hidden && Number.isFinite(toast.expiresAt) && toast.expiresAt > now)
+    if (waiting.length === 0) return
+    const delay = Math.min(...waiting.map((toast) => toast.expiresAt)) - now
+    const timer = window.setTimeout(hideExpired, delay)
+    return () => window.clearTimeout(timer)
+  }, [current])
+
   return (
     <>
       <div className="flex flex-col gap-6">{children}</div>
       <div aria-live="polite" className="pointer-events-none fixed right-4 bottom-4 z-[70] grid w-80 gap-2">
-        {current.map((toast) => (
-          <article key={toast.id} className="pointer-events-auto rounded-lg border border-border bg-white p-3 shadow-lg">
-            <p className="text-sm font-medium text-neutral-900">
-              {toast.title} · {STATUS_LABEL[toast.status]}
-            </p>
-            <p className="mt-1 text-sm text-neutral-600">{toast.detail}</p>
-            {toast.hashes[0] ? (
-              <p className="mt-1 font-mono text-[11px] break-all text-neutral-500">
-                {toast.hashes.length === 1 ? toast.hashes[0] : `${toast.hashes[0]} +${toast.hashes.length - 1}`}
+        {current
+          .filter((toast) => !toast.hidden && toast.expiresAt > Date.now())
+          .map((toast) => (
+            <article key={`${toast.id}-${toast.status}`} className="pointer-events-auto rounded-lg border border-border bg-white p-3 shadow-lg">
+              <p className="text-sm font-medium text-neutral-900">
+                {toast.title} · {STATUS_LABEL[toast.status]}
               </p>
-            ) : null}
-            {toast.retryable || toast.status === "rejected" || toast.status === "completed" || toast.status === "failed" ? (
-              <div className="mt-2 flex gap-3 text-sm">
-                {toast.retryable ? (
-                  <button type="button" onClick={() => retryProcess(toast.id)} className="underline">
-                    Try again
-                  </button>
-                ) : null}
-                {toast.status === "rejected" || toast.status === "completed" || toast.status === "failed" ? (
-                  <button type="button" onClick={() => dismissProcessToast(toast.id)} className="underline">
-                    Dismiss
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </article>
-        ))}
+              <p className="mt-1 text-sm text-neutral-600">{toast.detail}</p>
+              {toast.hashes[0] ? (
+                <p className="mt-1 font-mono text-[11px] break-all text-neutral-500">
+                  {toast.hashes.length === 1 ? toast.hashes[0] : `${toast.hashes[0]} +${toast.hashes.length - 1}`}
+                </p>
+              ) : null}
+              {toast.retryable || toast.status === "rejected" || toast.status === "completed" || toast.status === "failed" ? (
+                <div className="mt-2 flex gap-3 text-sm">
+                  {toast.retryable ? (
+                    <button type="button" onClick={() => retryProcess(toast.id)} className="underline">
+                      Try again
+                    </button>
+                  ) : null}
+                  {toast.status === "rejected" || toast.status === "completed" || toast.status === "failed" ? (
+                    <button type="button" onClick={() => dismissProcessToast(toast.id)} className="underline">
+                      Dismiss
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </article>
+          ))}
       </div>
     </>
   )
