@@ -64,13 +64,16 @@ const SORT_COLUMN: Record<SellerQuery["sort"], InvoiceSortKey> = {
   discount: "discount",
 }
 
-function shownInvoices(invoices: SellerInvoiceRow[], includeSold: boolean) {
-  return includeSold ? invoices : invoices.filter((invoice) => invoice.unsold)
-}
+type InvoicePayment = "due" | "overdue" | "paid" | "all"
 
 function isOverdue(today: string, dueDate: string) {
   const days = daysUntilDue(today, dueDate)
   return days !== null && days < 0
+}
+
+function paymentOf(invoice: SellerInvoiceRow, today: string): Exclude<InvoicePayment, "all"> {
+  if (invoice.repaid) return "paid"
+  return isOverdue(today, invoice.dueDate) ? "overdue" : "due"
 }
 
 function quoteLabel(invoice: SellerInvoiceRow) {
@@ -99,27 +102,52 @@ export function SellerInvoices({
 }) {
   const [query, setQuery] = useState<SellerQuery>(blankSellerQuery)
   const [overduePage, setOverduePage] = useState(1)
-  const [draft, setDraft] = useState({ q: "", sale: "all" as SellerSale })
-  const [includeSold, setIncludeSold] = useState(true)
+  const [draft, setDraft] = useState({ q: "", sale: "all" as SellerSale, payment: "due" as InvoicePayment })
+  const [payment, setPayment] = useState<InvoicePayment>("due")
   const today = useLocalDate()
-  const filtersActive = sellerFiltersActive(query)
+  const filtersActive = sellerFiltersActive(query) || payment !== "due"
 
   if (invoices.length === 0) return <EmptyInvoices actions={actions} />
 
-  const currentInvoices = invoices.filter((invoice) => !isOverdue(today, invoice.dueDate))
-  const overdueInvoices = invoices.filter((invoice) => isOverdue(today, invoice.dueDate))
-  const current = selectSellerInvoices(shownInvoices(currentInvoices, includeSold), query)
-  const overdue = selectSellerInvoices(shownInvoices(overdueInvoices, includeSold), { ...query, page: overduePage })
+  const tables =
+    payment === "all"
+      ? [
+          {
+            title: "Current Invoices",
+            rows: invoices.filter((invoice) => !isOverdue(today, invoice.dueDate)),
+            page: query.page,
+            emptyNone: "No current invoices.",
+            onPage: (page: number) => setQuery((currentQuery) => ({ ...currentQuery, page })),
+          },
+          {
+            title: "Past Invoices",
+            rows: invoices.filter((invoice) => isOverdue(today, invoice.dueDate)),
+            page: overduePage,
+            emptyNone: "No past invoices.",
+            onPage: setOverduePage,
+          },
+        ]
+      : [
+          {
+            title: payment === "due" ? "Due" : payment === "overdue" ? "Overdue" : "Paid",
+            rows: invoices.filter((invoice) => paymentOf(invoice, today) === payment),
+            page: query.page,
+            emptyNone: payment === "due" ? "No due invoices." : payment === "overdue" ? "No overdue invoices." : "No paid invoices.",
+            onPage: (page: number) => setQuery((currentQuery) => ({ ...currentQuery, page })),
+          },
+        ]
 
   function onSearch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const parsed = parseSellerQuery({ q: draft.q, sale: draft.sale })
+    setPayment(draft.payment)
     setOverduePage(1)
     setQuery((currentQuery) => ({ ...currentQuery, q: parsed.q, sale: parsed.sale, offer: "any", page: 1 }))
   }
 
   function clear() {
-    setDraft({ q: "", sale: "all" })
+    setDraft({ q: "", sale: "all", payment: "due" })
+    setPayment("due")
     setOverduePage(1)
     setQuery(blankSellerQuery)
   }
@@ -160,28 +188,20 @@ export function SellerInvoices({
             <option value="unsold">Unsold</option>
             <option value="sold">Sold</option>
           </Select>
+          <Select
+            name="payment"
+            value={draft.payment}
+            onChange={(event) => setDraft((current) => ({ ...current, payment: event.target.value as InvoicePayment }))}
+            aria-label="Due status"
+          >
+            <option value="due">Due</option>
+            <option value="overdue">Overdue</option>
+            <option value="paid">Paid</option>
+            <option value="all">All</option>
+          </Select>
           <Button type="submit" variant="secondary">
             Search
           </Button>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={includeSold}
-            onClick={() => {
-              setIncludeSold((current) => !current)
-              setOverduePage(1)
-              setQuery((currentQuery) => ({ ...currentQuery, page: 1 }))
-            }}
-            className="flex h-10 items-center gap-2 text-sm text-neutral-900"
-          >
-            <span
-              aria-hidden
-              className={`relative h-5 w-9 shrink-0 rounded-full ${includeSold ? "bg-neutral-900" : "bg-neutral-300"}`}
-            >
-              <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white ${includeSold ? "left-4" : "left-0.5"}`} />
-            </span>
-            Include Sold
-          </button>
           {filtersActive ? (
             <button type="button" onClick={clear} className="text-sm font-medium text-neutral-900 underline">
               Clear
@@ -190,30 +210,21 @@ export function SellerInvoices({
         </form>
         {actions ? <div className="ml-auto shrink-0">{actions}</div> : null}
       </div>
-      <InvoiceTable
-        title="Current Invoices"
-        empty={currentInvoices.length === 0 ? "No current invoices." : "No invoices match these filters."}
-        selected={current}
-        today={today}
-        rate={rate}
-        auctionHours={auctionHours}
-        query={query}
-        onChanged={onChanged}
-        onSort={sortBy}
-        onPage={(page) => setQuery((currentQuery) => ({ ...currentQuery, page }))}
-      />
-      <InvoiceTable
-        title="Past Invoices"
-        empty={overdueInvoices.length === 0 ? "No past invoices." : "No invoices match these filters."}
-        selected={overdue}
-        today={today}
-        rate={rate}
-        auctionHours={auctionHours}
-        query={query}
-        onChanged={onChanged}
-        onSort={sortBy}
-        onPage={setOverduePage}
-      />
+      {tables.map((table) => (
+        <InvoiceTable
+          key={table.title}
+          title={table.title}
+          empty={table.rows.length === 0 ? table.emptyNone : "No invoices match these filters."}
+          selected={selectSellerInvoices(table.rows, { ...query, page: table.page })}
+          today={today}
+          rate={rate}
+          auctionHours={auctionHours}
+          query={query}
+          onChanged={onChanged}
+          onSort={sortBy}
+          onPage={table.onPage}
+        />
+      ))}
     </div>
   )
 }
