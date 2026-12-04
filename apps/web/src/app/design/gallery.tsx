@@ -14,6 +14,7 @@ import { Select } from "@/app/ui/select"
 import { Stat } from "@/app/ui/stat"
 import { InvoiceFacts, InvoiceRecordTable, BidFacts, type InvoiceRecord } from "../portal/invoice-record"
 import { AuctionHoursButton } from "../portal/seller-controls"
+import { OutcomeShare, VolumeBars } from "../portal/mandate-preview-charts"
 import { MoneyGroup } from "../portal/money-value"
 
 const ChartTypes = dynamic(() => import("../portal/seller-charts").then((module) => module.ChartTypes), {
@@ -231,7 +232,7 @@ export function DesignGallery() {
                 <Button variant="quiet" onClick={() => setShowPreview(true)}>
                   Preview
                 </Button>
-                <div className="inline-flex rounded-md border border-border p-0.5" role="radiogroup" aria-label="Preview window">
+                <div className="box-border inline-flex h-10 items-stretch rounded-md border border-border p-0.5" role="radiogroup" aria-label="Preview window">
                   {(
                     [
                       ["90", "90 days"],
@@ -244,7 +245,7 @@ export function DesignGallery() {
                       type="button"
                       aria-pressed={previewWindow === id}
                       onClick={() => setPreviewWindow(id)}
-                      className={`rounded px-2.5 py-1 text-sm ${previewWindow === id ? "bg-neutral-900 text-white" : "text-neutral-600"}`}
+                      className={`inline-flex items-center rounded px-2.5 text-sm ${previewWindow === id ? "bg-neutral-900 text-white" : "text-neutral-600"}`}
                     >
                       {label}
                     </button>
@@ -255,18 +256,24 @@ export function DesignGallery() {
                 <section className="border-t border-border pt-5">
                   <h3 className="text-base font-semibold tracking-tight text-neutral-950">Historical preview</h3>
                   <p className="mt-1 text-sm text-neutral-500">
-                    Sold invoices this mandate would have won on price, at 10.0%. Features are not used for an invite.
+                    Sold invoices this mandate would have won on price, at 10.0%.
                   </p>
-                  <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 text-sm">
-                    <Fact numeric ink label="Could have bought" value="12 · 860,000.00 USD" />
-                    <Fact numeric ink label="Of sold volume" value="12 of 40 · 860,000.00 of 2,400,000.00 USD" />
-                    <Fact numeric ink label="Against the limit" value="860,000.00 USD against a limit of 1,000,000.00 USD. 12 of 12 would have fit, in sold-date order." />
-                  </dl>
-                  <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 text-sm">
-                    <Fact numeric ink label="Repaid" value="8 · 540,000.00 USD" />
-                    <Fact numeric ink label="Overdue" value="1 · 40,000.00 USD" />
-                    <Fact numeric ink label="Not yet due" value="3 · 280,000.00 USD" />
-                  </dl>
+                  <div className="mt-4">
+                    <VolumeBars
+                      sold={{ count: 40, faceUsd: 2_400_000 }}
+                      bought={{ count: 12, faceUsd: 860_000 }}
+                      limitUsd={1_000_000}
+                      limitPercent={null}
+                    />
+                    <p className="mt-3 text-sm text-neutral-500">12 of 12 would have fit, in sold-date order.</p>
+                  </div>
+                  <div className="mt-6">
+                    <OutcomeShare
+                      repaid={{ count: 8, faceUsd: 540_000, missingUsd: 0 }}
+                      overdue={{ count: 1, faceUsd: 40_000, missingUsd: 0 }}
+                      current={{ count: 3, faceUsd: 280_000, missingUsd: 0 }}
+                    />
+                  </div>
                 </section>
               ) : null}
             </div>

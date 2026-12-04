@@ -3,14 +3,14 @@
 import { useActionState, useEffect, useRef, useState } from "react"
 import type { ActionState } from "@/app/sandbox/actions"
 import { Button } from "@/app/ui/button"
-import { Fact } from "@/app/ui/fact"
 import { Field } from "@/app/ui/field"
 import { FormGroup } from "@/app/ui/form-group"
 import { Select } from "@/app/ui/select"
 import { createPortalBucket, previewPortalMandate, updatePortalBucket } from "./dashboard-actions"
-import { formatAmount, formatApr } from "./format"
+import { formatApr } from "./format"
 import type { DashboardBucket } from "./investor-data"
-import type { CountFace, CurrencySplit, FaceSplit, MandatePreview, PreviewWindow, ProductSplit } from "./mandate-preview"
+import { CurrencyShare, FaceShare, OutcomeShare, ProductShares, VolumeBars } from "./mandate-preview-charts"
+import type { MandatePreview, PreviewWindow } from "./mandate-preview"
 import type { FeatureChoice } from "./market-query"
 
 const inputClass =
@@ -183,11 +183,11 @@ export function BucketForm({
             return (
               <div key={feature.id} className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm font-medium text-neutral-600">{feature.name}</p>
-                <div className="inline-flex rounded-md border border-border p-0.5" role="radiogroup" aria-label={feature.name}>
+                <div className="box-border inline-flex h-10 items-stretch rounded-md border border-border p-0.5" role="radiogroup" aria-label={feature.name}>
                   {(["any", "yes", "no"] as const).map((value) => (
                     <label
                       key={value}
-                      className="cursor-pointer rounded px-2.5 py-1 text-sm text-neutral-600 has-[:checked]:bg-neutral-900 has-[:checked]:text-white"
+                      className="inline-flex cursor-pointer items-center rounded px-2.5 text-sm text-neutral-600 has-[:checked]:bg-neutral-900 has-[:checked]:text-white"
                     >
                       <input
                         type="radio"
@@ -299,7 +299,7 @@ function WindowSwitch({
     { id: "all", label: "All" },
   ]
   return (
-    <div className="inline-flex rounded-md border border-border p-0.5" role="radiogroup" aria-label="Preview window">
+    <div className="box-border inline-flex h-10 items-stretch rounded-md border border-border p-0.5" role="radiogroup" aria-label="Preview window">
       {options.map((option) => (
         <button
           key={option.id}
@@ -307,7 +307,7 @@ function WindowSwitch({
           disabled={disabled}
           aria-pressed={value === option.id}
           onClick={() => onChange(option.id)}
-          className={`rounded px-2.5 py-1 text-sm disabled:opacity-60 ${value === option.id ? "bg-neutral-900 text-white" : "text-neutral-600"}`}
+          className={`inline-flex items-center rounded px-2.5 text-sm disabled:opacity-60 ${value === option.id ? "bg-neutral-900 text-white" : "text-neutral-600"}`}
         >
           {option.label}
         </button>
@@ -317,34 +317,27 @@ function WindowSwitch({
 }
 
 function PreviewPanel({ preview }: { preview: MandatePreview }) {
-  const limit =
-    preview.limitUsd === null
-      ? "The limit could not be priced."
-      : `${formatAmount(preview.bought.faceUsd)} USD against a limit of ${formatAmount(preview.limitUsd)} USD${
-          preview.limitPercent === null ? "" : ` (${formatAmount(preview.limitPercent)}% of today's portfolio)`
-        }.`
-  const fit = preview.fitCount === null ? "" : ` ${preview.fitCount} of ${preview.bought.count} would have fit, in sold-date order.`
+  const fit = preview.fitCount === null ? null : `${preview.fitCount} of ${preview.bought.count} would have fit, in sold-date order.`
   return (
     <section className="border-t border-border pt-5">
       <h3 className="text-base font-semibold tracking-tight text-neutral-950">Historical preview</h3>
       <p className="mt-1 text-sm text-neutral-500">
-        Sold invoices this mandate would have won on price, at {formatApr(preview.apr)}. Features are not used for an invite.
+        Sold invoices this mandate would have won on price, at {formatApr(preview.apr)}.
         {preview.paused ? " A paused mandate is not invited. This count uses the terms as if it were active." : ""}
       </p>
       {preview.limitNote ? <p className="mt-1 text-sm text-neutral-500">{preview.limitNote}</p> : null}
-      <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 text-sm">
-        <Fact numeric ink label="Could have bought" value={countFace(preview.bought)} />
-        <Fact numeric ink
-          label="Of sold volume"
-          value={`${preview.bought.count} of ${preview.sold.count} · ${formatAmount(preview.bought.faceUsd)} of ${formatAmount(preview.sold.faceUsd)} USD`}
-        />
-        <Fact numeric ink label="Against the limit" value={`${limit}${fit}`} />
-      </dl>
-      <dl className="mt-4 flex flex-wrap gap-x-6 gap-y-3 text-sm">
-        <Fact numeric ink label="Repaid" value={countFace(preview.outcomes.repaid)} />
-        <Fact numeric ink label="Overdue" value={countFace(preview.outcomes.overdue)} />
-        <Fact numeric ink label="Not yet due" value={countFace(preview.outcomes.current)} />
-      </dl>
+      {preview.sold.count > 0 ? (
+        <div className="mt-4">
+          <VolumeBars
+            sold={preview.sold}
+            bought={preview.bought}
+            limitUsd={preview.limitUsd}
+            limitPercent={preview.limitPercent}
+          />
+          {preview.limitUsd === null ? <p className="mt-3 text-sm text-neutral-500">The limit could not be priced.</p> : null}
+          {fit ? <p className="mt-3 text-sm text-neutral-500">{fit}</p> : null}
+        </div>
+      ) : null}
       {preview.bought.missingUsd > 0 ? (
         <p className="mt-3 text-sm text-neutral-500">{preview.bought.missingUsd} bought invoices have no USD face value.</p>
       ) : null}
@@ -353,75 +346,15 @@ function PreviewPanel({ preview }: { preview: MandatePreview }) {
       ) : null}
       {preview.bought.count === 0 ? <p className="mt-4 text-sm text-neutral-500">No sold invoice would have been bought on these terms.</p> : null}
       {preview.bought.count > 0 ? (
-        <div className="mt-4 grid gap-4">
-          <SplitList title="Sellers" rows={preview.sellers} />
-          <SplitList title="Obligors" rows={preview.obligors} />
-          <CurrencyList rows={preview.currencies} />
-          <ProductList rows={preview.products} />
+        <div className="mt-6 grid gap-6">
+          <OutcomeShare repaid={preview.outcomes.repaid} overdue={preview.outcomes.overdue} current={preview.outcomes.current} />
+          <FaceShare title="Sellers" rows={preview.sellers} />
+          <FaceShare title="Obligors" rows={preview.obligors} />
+          <CurrencyShare rows={preview.currencies} />
+          <ProductShares rows={preview.products} />
         </div>
       ) : null}
     </section>
-  )
-}
-
-function countFace(count: CountFace) {
-  return `${count.count} · ${formatAmount(count.faceUsd)} USD`
-}
-
-function SplitList({ title, rows }: { title: string; rows: FaceSplit[] }) {
-  return (
-    <div>
-      <h4 className="text-xs font-medium tracking-wide text-neutral-500 uppercase">{title}</h4>
-      <ul className="mt-2 space-y-1 text-sm">
-        {rows.map((row) => (
-          <li key={row.id} className="flex justify-between gap-3 tabular-nums">
-            <span className="text-neutral-900">{row.name}</span>
-            <span className="text-neutral-600">
-              {row.count} · {formatAmount(row.faceUsd)} USD
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-function CurrencyList({ rows }: { rows: CurrencySplit[] }) {
-  return (
-    <div>
-      <h4 className="text-xs font-medium tracking-wide text-neutral-500 uppercase">Currencies</h4>
-      <ul className="mt-2 space-y-1 text-sm">
-        {rows.map((row) => (
-          <li key={row.currency} className="flex justify-between gap-3 tabular-nums">
-            <span className="text-neutral-900">{row.currency}</span>
-            <span className="text-neutral-600">
-              {row.count} · {formatAmount(row.face)} {row.currency} · {formatAmount(row.faceUsd)} USD
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
-}
-
-function ProductList({ rows }: { rows: ProductSplit[] }) {
-  return (
-    <div>
-      <h4 className="text-xs font-medium tracking-wide text-neutral-500 uppercase">Products</h4>
-      {rows.length === 0 ? <p className="mt-2 text-sm text-neutral-500">No product lines.</p> : null}
-      <ul className="mt-2 space-y-1 text-sm">
-        {rows.map((row) => (
-          <li key={`${row.product}::${row.unit}`} className="flex justify-between gap-3 tabular-nums">
-            <span className="text-neutral-900">
-              {row.product} ({row.unit})
-            </span>
-            <span className="text-neutral-600">
-              {row.invoices} · {formatAmount(row.amount)} {row.unit}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
   )
 }
 

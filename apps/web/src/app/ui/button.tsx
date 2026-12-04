@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes } from "react"
 
 const faces = {
-  primary: "bg-neutral-900 text-white enabled:hover:bg-neutral-700",
+  primary: "border border-transparent bg-neutral-900 text-white enabled:hover:bg-neutral-700",
   secondary: "border border-black bg-white text-neutral-900 enabled:hover:bg-neutral-100",
   quiet: "border border-border bg-white text-neutral-900",
 } as const
@@ -29,7 +29,7 @@ export function Button({
   return (
     <button
       type={type}
-      className={`inline-flex items-center justify-center rounded-md font-medium disabled:opacity-60 ${sizes[size]} ${faces[variant]} ${fullWidth ? "w-full" : ""} ${className}`}
+      className={`box-border inline-flex items-center justify-center rounded-md font-medium disabled:opacity-60 ${sizes[size]} ${faces[variant]} ${fullWidth ? "w-full" : ""} ${className}`}
       {...props}
     />
   )
