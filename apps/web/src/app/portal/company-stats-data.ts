@@ -1,4 +1,5 @@
 import { loadUsdRate } from "@/app/match/rate"
+import { selectAll, selectIn } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import { companyBookStats, type CompanyBooksData, type CompanyStatsInput } from "./company-stats"
 
@@ -8,6 +9,10 @@ const INVOICE_COLUMNS =
 export async function loadCompanyBooks(organisationId: string, suppliedRate?: number | null): Promise<CompanyBooksData> {
   const supabase = createServiceClient()
   const usdRate = suppliedRate === undefined ? await loadUsdRate() : suppliedRate
+  const invoicesWhere = (column: string) =>
+    selectAll((from, to) =>
+      supabase.from("organisation_invoices").select(INVOICE_COLUMNS).eq(column, organisationId).order("id").range(from, to),
+    )
   const [organisation, industryLinks, currencies, sold, owed, bought] = await Promise.all([
     supabase
       .from("organisations")
@@ -16,42 +21,18 @@ export async function loadCompanyBooks(organisationId: string, suppliedRate?: nu
       .maybeSingle(),
     supabase.from("organisation_industries").select("industry_id").eq("organisation_id", organisationId),
     supabase.from("organisation_currencies").select("currency").eq("organisation_id", organisationId).eq("use", "invoices"),
-    supabase.from("organisation_invoices").select(INVOICE_COLUMNS).eq("seller_organisation_id", organisationId),
-    supabase.from("organisation_invoices").select(INVOICE_COLUMNS).eq("obligor_organisation_id", organisationId),
-    supabase.from("organisation_invoices").select(INVOICE_COLUMNS).eq("buyer_organisation_id", organisationId),
+    invoicesWhere("seller_organisation_id"),
+    invoicesWhere("obligor_organisation_id"),
+    invoicesWhere("buyer_organisation_id"),
   ])
-  const failed = [organisation, industryLinks, currencies, sold, owed, bought].find((result) => result.error)
+  const failed = [organisation, industryLinks, currencies].find((result) => result.error)
   if (failed?.error) throw new Error(failed.error.message)
   if (!organisation.data) throw new Error("That company could not be found.")
 
-  const invoiceRows = uniqueInvoices([...(sold.data ?? []), ...(owed.data ?? []), ...(bought.data ?? [])])
+  const invoiceRows = uniqueInvoices([...sold, ...owed, ...bought])
   const invoiceIds = invoiceRows.map((row) => String(row.id))
   const industryIds = uniqueText((industryLinks.data ?? []).map((row) => row.industry_id))
-  const [lines, rounds, invitations, offers, industryNames] = await Promise.all([
-    invoiceIds.length === 0
-      ? empty()
-      : supabase.from("organisation_invoice_lines").select("invoice_id, product, unit, amount").in("invoice_id", invoiceIds),
-    invoiceIds.length === 0
-      ? empty()
-      : supabase.from("auction_rounds").select("id, invoice_id, status, created_at, updated_at").in("invoice_id", invoiceIds),
-    invoiceIds.length === 0
-      ? empty()
-      : supabase.from("auction_invitations").select("round_id, state").in("invoice_id", invoiceIds),
-    invoiceIds.length === 0
-      ? empty()
-      : supabase.from("invoice_offers").select("round_id, apr").in("invoice_id", invoiceIds),
-    industryIds.length === 0 ? empty() : supabase.from("industries").select("name").in("id", industryIds),
-  ])
-  const related = [lines, rounds, invitations, offers, industryNames].find((result) => result.error)
-  if (related?.error) throw new Error(related.error.message)
-
   const bucketIds = [...new Set(invoiceRows.map((row) => row.buyer_bucket_id).filter((id): id is string => typeof id === "string" && id.length > 0))]
-  const buckets =
-    bucketIds.length === 0
-      ? { data: [], error: null }
-      : await supabase.from("organisation_buckets").select("id, apr").in("id", bucketIds)
-  if (buckets.error) throw new Error(buckets.error.message)
-
   const partyIds = [
     ...new Set(
       invoiceRows.flatMap((row) => [
@@ -61,11 +42,25 @@ export async function loadCompanyBooks(organisationId: string, suppliedRate?: nu
       ]).filter(Boolean),
     ),
   ]
-  const parties =
-    partyIds.length === 0
-      ? { data: [], error: null }
-      : await supabase.from("organisations").select("id, legal_name").in("id", partyIds)
-  if (parties.error) throw new Error(parties.error.message)
+  const [lines, rounds, invitations, offers, buckets, parties, industryNames] = await Promise.all([
+    selectIn(invoiceIds, (chunk, from, to) =>
+      supabase.from("organisation_invoice_lines").select("invoice_id, product, unit, amount").in("invoice_id", chunk).order("id").range(from, to),
+    ),
+    selectIn(invoiceIds, (chunk, from, to) =>
+      supabase.from("auction_rounds").select("id, invoice_id, status, created_at, updated_at").in("invoice_id", chunk).order("id").range(from, to),
+    ),
+    selectIn(invoiceIds, (chunk, from, to) =>
+      supabase.from("auction_invitations").select("round_id, state").in("invoice_id", chunk).order("id").range(from, to),
+    ),
+    selectIn(invoiceIds, (chunk, from, to) =>
+      supabase.from("invoice_offers").select("round_id, apr").in("invoice_id", chunk).order("id").range(from, to),
+    ),
+    selectIn(bucketIds, (chunk, from, to) => supabase.from("organisation_buckets").select("id, apr").in("id", chunk).order("id").range(from, to)),
+    selectIn(partyIds, (chunk, from, to) =>
+      supabase.from("organisations").select("id, legal_name").in("id", chunk).order("id").range(from, to),
+    ),
+    selectIn(industryIds, (chunk, from, to) => supabase.from("industries").select("name").in("id", chunk).order("id").range(from, to)),
+  ])
 
   const input: CompanyStatsInput = {
     organisationId,
@@ -87,29 +82,29 @@ export async function loadCompanyBooks(organisationId: string, suppliedRate?: nu
       repaymentAmount: num(row.repayment_amount),
       buyerBucketId: typeof row.buyer_bucket_id === "string" ? row.buyer_bucket_id : null,
     })),
-    rounds: (rounds.data ?? []).map((row) => ({
+    rounds: rounds.map((row) => ({
       id: String(row.id),
       invoiceId: String(row.invoice_id),
       status: String(row.status ?? ""),
       createdAt: dateOnly(row.created_at),
       updatedAt: dateOnly(row.updated_at),
     })),
-    invitations: (invitations.data ?? []).map((row) => ({
+    invitations: invitations.map((row) => ({
       roundId: String(row.round_id),
       state: String(row.state ?? ""),
     })),
-    offers: (offers.data ?? []).map((row) => ({
+    offers: offers.map((row) => ({
       roundId: String(row.round_id),
       apr: num(row.apr),
     })),
-    lines: (lines.data ?? []).map((row) => ({
+    lines: lines.map((row) => ({
       invoiceId: String(row.invoice_id),
       product: String(row.product ?? ""),
       unit: String(row.unit ?? ""),
       amount: num(row.amount),
     })),
-    bucketAprs: (buckets.data ?? []).map((row) => ({ id: String(row.id), apr: num(row.apr) })),
-    names: (parties.data ?? []).map((row) => ({ id: String(row.id), name: String(row.legal_name ?? "") })),
+    bucketAprs: buckets.map((row) => ({ id: String(row.id), apr: num(row.apr) })),
+    names: parties.map((row) => ({ id: String(row.id), name: String(row.legal_name ?? "") })),
     today: new Date().toISOString().slice(0, 10),
     usdRate,
   }
@@ -119,7 +114,7 @@ export async function loadCompanyBooks(organisationId: string, suppliedRate?: nu
     companyId: String(organisation.data.company_id ?? ""),
     country: String(organisation.data.country ?? ""),
     description: String(organisation.data.description ?? ""),
-    industries: uniqueText((industryNames.data ?? []).map((row) => row.name)).sort((left, right) => left.localeCompare(right)),
+    industries: uniqueText(industryNames.map((row) => row.name)).sort((left, right) => left.localeCompare(right)),
     invoiceCurrencies: uniqueText((currencies.data ?? []).map((row) => String(row.currency ?? "").toUpperCase())).sort((left, right) =>
       left.localeCompare(right),
     ),
@@ -129,10 +124,6 @@ export async function loadCompanyBooks(organisationId: string, suppliedRate?: nu
     obligor: stats.obligor,
     source: input,
   }
-}
-
-function empty() {
-  return Promise.resolve({ data: [], error: null })
 }
 
 function uniqueText(values: unknown[]) {

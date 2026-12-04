@@ -52,6 +52,13 @@ function xrpLines(xrp: MultisigXrp) {
   )
 }
 
+function writesLabel(amount: number, shown: Array<{ amount: number }>, total: number) {
+  const largest = shown.reduce((max, part) => Math.max(max, part.amount), 0)
+  if (amount >= largest) return true
+  const others = shown.reduce((sum, part) => sum + (part.amount < largest ? part.amount : 0), 0)
+  return total > 0 && others / total >= 0.01
+}
+
 function PortfolioCard({ parts, xrp }: { parts: PortfolioParts; xrp: MultisigXrp }) {
   const { total, shown } = shares(parts)
   return (
@@ -74,9 +81,13 @@ function PortfolioCard({ parts, xrp }: { parts: PortfolioParts; xrp: MultisigXrp
         <div className="mt-auto pt-6">
           <div className="flex gap-1">
             {shown.map((part) => (
-              <div key={part.key} style={{ width: `${(part.amount / total) * 100}%` }} className="min-w-0">
-                <p className="text-2xl font-semibold tracking-tight">{part.percent}%</p>
-                <p className="text-xs text-muted">{part.name}</p>
+              <div key={part.key} style={{ width: `${(part.amount / total) * 100}%` }} className="min-w-0 overflow-hidden">
+                {writesLabel(part.amount, shown, total) ? (
+                  <>
+                    <p className="text-2xl font-semibold tracking-tight">{part.percent}%</p>
+                    <p className="truncate text-xs text-muted">{part.name}</p>
+                  </>
+                ) : null}
               </div>
             ))}
           </div>

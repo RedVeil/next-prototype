@@ -4,6 +4,7 @@ import { daysUntilDue } from "@/app/match/match"
 import { frankfurterRate, loadUsdRate } from "@/app/match/rate"
 import { loadInvestorInvitations, loadSellerAuction, sellerRounds } from "@/auction/domain"
 import { chosenBid } from "@/auction/price"
+import { selectAll, selectIn } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import { loadCompanyBooks } from "../portal/company-stats-data"
 import { loadBoughtInvoices, loadInvestorBuckets, loadInvestorHistory, loadInvestorStats, wonSaleRates } from "../portal/investor-data"
@@ -112,13 +113,16 @@ function optionalNum(value: unknown) {
 async function loadInvoiceGoods(supabase: ReturnType<typeof createServiceClient>, invoiceIds: string[]) {
   const goods = new Map<string, string>()
   if (invoiceIds.length === 0) return goods
-  const lineResult = await supabase
-    .from("organisation_invoice_lines")
-    .select("invoice_id, product, amount, unit")
-    .in("invoice_id", invoiceIds)
-  if (lineResult.error) throw new Error(lineResult.error.message)
+  const lines = await selectIn(invoiceIds, (chunk, from, to) =>
+    supabase
+      .from("organisation_invoice_lines")
+      .select("invoice_id, product, amount, unit")
+      .in("invoice_id", chunk)
+      .order("id")
+      .range(from, to),
+  )
   const grouped = new Map<string, { product: string; unit: string; amount: number }[]>()
-  for (const row of lineResult.data ?? []) {
+  for (const row of lines) {
     const invoiceId = row.invoice_id as string
     const list = grouped.get(invoiceId) ?? []
     list.push({ product: String(row.product ?? ""), unit: String(row.unit ?? ""), amount: num(row.amount) })
@@ -279,25 +283,27 @@ export async function loadInvoicesPanel(address?: string) {
   if (!session.roles.includes("seller")) throw new Error("Sign in as a seller.")
   const id = session.organisationId
   const supabase = createServiceClient()
-  const [invoicesResult, organisationsResult, hoursResult, usdRate, rounds] = await Promise.all([
-    supabase
-      .from("organisation_invoices")
-      .select(
-        "id, document_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, sold_date, repaid, repaid_date",
-      )
-      .eq("seller_organisation_id", id),
-    supabase.from("organisations").select("id, legal_name").order("legal_name"),
+  const [invoiceRows, organisations, hoursResult, usdRate, rounds] = await Promise.all([
+    selectAll((from, to) =>
+      supabase
+        .from("organisation_invoices")
+        .select(
+          "id, document_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, sold_price, sold_date, repaid, repaid_date",
+        )
+        .eq("seller_organisation_id", id)
+        .order("id")
+        .range(from, to),
+    ),
+    selectAll((from, to) => supabase.from("organisations").select("id, legal_name").order("legal_name").order("id").range(from, to)),
     supabase.from("organisations").select("auction_duration_hours").eq("id", id).maybeSingle(),
     loadUsdRate(),
     sellerRounds(id),
   ])
-  if (invoicesResult.error) throw new Error(invoicesResult.error.message)
-  if (organisationsResult.error) throw new Error(organisationsResult.error.message)
   if (hoursResult.error) throw new Error(hoursResult.error.message)
-  const names = new Map((organisationsResult.data ?? []).map((row) => [row.id as string, String(row.legal_name ?? "")]))
-  const invoiceIds = (invoicesResult.data ?? []).map((row) => row.id as string)
+  const names = new Map(organisations.map((row) => [row.id as string, String(row.legal_name ?? "")]))
+  const invoiceIds = invoiceRows.map((row) => row.id as string)
   const [goods, saleRates] = await Promise.all([loadInvoiceGoods(supabase, invoiceIds), wonSaleRates(invoiceIds)])
-  const invoices: SellerInvoiceRow[] = (invoicesResult.data ?? []).map((row) => {
+  const invoices: SellerInvoiceRow[] = invoiceRows.map((row) => {
     const invoiceId = row.id as string
     const unsold = !row.buyer_organisation_id
     const round = unsold && !row.repaid ? rounds.get(invoiceId) : null
@@ -326,7 +332,7 @@ export async function loadInvoicesPanel(address?: string) {
   return {
     invoices,
     usdRate,
-    organisations: (organisationsResult.data ?? []).map((row) => ({
+    organisations: organisations.map((row) => ({
       id: row.id as string,
       legalName: String(row.legal_name ?? ""),
     })),

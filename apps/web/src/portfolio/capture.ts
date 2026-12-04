@@ -1,6 +1,7 @@
 import { loadUsdRate } from "@/app/match/rate"
 import { isValidClassicAddress } from "xrpl"
 import { roundMoney, toRlusd } from "@/app/sandbox/settle"
+import { selectAll, selectIn } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import { rlusdBalances } from "./balances"
 
@@ -47,13 +48,16 @@ function outstandingRlusd(holdings: InvoiceHolding[], rate: number | null, previ
 async function reservedByOrganisation(supabase: ServiceClient, organisationIds: string[]) {
   const reserved = new Map<string, number>()
   if (organisationIds.length === 0) return reserved
-  const offers = await supabase
-    .from("invoice_offers")
-    .select("investor_organisation_id, rlusd_amount")
-    .in("investor_organisation_id", organisationIds)
-    .eq("status", "signed")
-  if (offers.error && !offers.error.message.includes("invoice_offers")) throw new Error(offers.error.message)
-  for (const row of offers.data ?? []) {
+  const offers = await selectIn(organisationIds, (chunk, from, to) =>
+    supabase
+      .from("invoice_offers")
+      .select("investor_organisation_id, rlusd_amount")
+      .in("investor_organisation_id", chunk)
+      .eq("status", "signed")
+      .order("id")
+      .range(from, to),
+  )
+  for (const row of offers) {
     const id = row.investor_organisation_id as string
     reserved.set(id, (reserved.get(id) ?? 0) + num(row.rlusd_amount))
   }
@@ -62,12 +66,13 @@ async function reservedByOrganisation(supabase: ServiceClient, organisationIds: 
 }
 
 async function wallets(supabase: ServiceClient, organisationId?: string) {
-  let query = supabase.from("organisations").select("id, xrpl_address")
-  if (organisationId) query = query.eq("id", organisationId)
-  const organisations = await query
-  if (organisations.error) throw new Error(organisations.error.message)
+  const organisations = await selectAll((from, to) => {
+    let query = supabase.from("organisations").select("id, xrpl_address")
+    if (organisationId) query = query.eq("id", organisationId)
+    return query.order("id").range(from, to)
+  })
   const listed: WalletRow[] = []
-  for (const row of organisations.data ?? []) {
+  for (const row of organisations) {
     const account = typeof row.xrpl_address === "string" ? row.xrpl_address : ""
     if (!isValidClassicAddress(account)) continue
     listed.push({ organisationId: row.id as string, account })
@@ -78,13 +83,16 @@ async function wallets(supabase: ServiceClient, organisationId?: string) {
 async function latestSnapshots(supabase: ServiceClient, organisationIds: string[]) {
   const latest = new Map<string, SnapshotPoint>()
   if (organisationIds.length === 0) return latest
-  const snapshots = await supabase
-    .from("organisation_portfolio_snapshots")
-    .select("organisation_id, captured_at, outstanding_rlusd")
-    .in("organisation_id", organisationIds)
-    .order("captured_at", { ascending: false })
-  if (snapshots.error) throw new Error(snapshots.error.message)
-  for (const row of snapshots.data ?? []) {
+  const snapshots = await selectIn(organisationIds, (chunk, from, to) =>
+    supabase
+      .from("organisation_portfolio_snapshots")
+      .select("organisation_id, captured_at, outstanding_rlusd")
+      .in("organisation_id", chunk)
+      .order("captured_at", { ascending: false })
+      .order("id")
+      .range(from, to),
+  )
+  for (const row of snapshots) {
     const id = row.organisation_id as string
     if (latest.has(id)) continue
     latest.set(id, { capturedAt: String(row.captured_at), outstanding: num(row.outstanding_rlusd) })
@@ -95,13 +103,16 @@ async function latestSnapshots(supabase: ServiceClient, organisationIds: string[
 async function holdings(supabase: ServiceClient, organisationIds: string[]) {
   const byBuyer = new Map<string, InvoiceHolding[]>()
   if (organisationIds.length === 0) return byBuyer
-  const invoices = await supabase
-    .from("organisation_invoices")
-    .select("buyer_organisation_id, face_value, repayment_amount, currency")
-    .eq("repaid", false)
-    .in("buyer_organisation_id", organisationIds)
-  if (invoices.error) throw new Error(invoices.error.message)
-  for (const row of invoices.data ?? []) {
+  const invoices = await selectIn(organisationIds, (chunk, from, to) =>
+    supabase
+      .from("organisation_invoices")
+      .select("buyer_organisation_id, face_value, repayment_amount, currency")
+      .eq("repaid", false)
+      .in("buyer_organisation_id", chunk)
+      .order("id")
+      .range(from, to),
+  )
+  for (const row of invoices) {
     const buyerId = row.buyer_organisation_id as string | null
     if (!buyerId) continue
     const list = byBuyer.get(buyerId) ?? []

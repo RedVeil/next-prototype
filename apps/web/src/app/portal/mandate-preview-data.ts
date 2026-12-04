@@ -1,3 +1,4 @@
+import { selectAll } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import { loadUsdRate } from "../match/rate"
 import { previewMandate, previewRequest, type MandatePreview, type PreviewInvoice, type PreviewLine } from "./mandate-preview"
@@ -17,17 +18,30 @@ export async function loadMandatePreview(organisationId: string, formData: FormD
 
   const supabase = createServiceClient()
   const [invoices, organisations, links, industries, buckets, lines, snapshot, rate] = await Promise.all([
-    supabase
-      .from("organisation_invoices")
-      .select(
-        "id, seller_organisation_id, obligor_organisation_id, face_value, currency, risk_score, due_date, repaid, sold_price, sold_date, buyer_bucket_id",
-      )
-      .not("sold_date", "is", null),
-    supabase.from("organisations").select("id, legal_name, country"),
-    supabase.from("organisation_industries").select("organisation_id, industry_id"),
-    supabase.from("industries").select("id, name"),
-    supabase.from("organisation_buckets").select("id, apr"),
-    supabase.from("organisation_invoice_lines").select("invoice_id, product, amount, unit"),
+    selectAll((from, to) =>
+      supabase
+        .from("organisation_invoices")
+        .select(
+          "id, seller_organisation_id, obligor_organisation_id, face_value, currency, risk_score, due_date, repaid, sold_price, sold_date, buyer_bucket_id",
+        )
+        .not("sold_date", "is", null)
+        .order("id")
+        .range(from, to),
+    ),
+    selectAll((from, to) => supabase.from("organisations").select("id, legal_name, country").order("id").range(from, to)),
+    selectAll((from, to) =>
+      supabase
+        .from("organisation_industries")
+        .select("organisation_id, industry_id")
+        .order("organisation_id")
+        .order("industry_id")
+        .range(from, to),
+    ),
+    selectAll((from, to) => supabase.from("industries").select("id, name").order("id").range(from, to)),
+    selectAll((from, to) => supabase.from("organisation_buckets").select("id, apr").order("id").range(from, to)),
+    selectAll((from, to) =>
+      supabase.from("organisation_invoice_lines").select("invoice_id, product, amount, unit").order("id").range(from, to),
+    ),
     supabase
       .from("organisation_portfolio_snapshots")
       .select("portfolio_rlusd")
@@ -38,14 +52,13 @@ export async function loadMandatePreview(organisationId: string, formData: FormD
     loadUsdRate(),
   ])
 
-  const failed = [invoices, organisations, links, industries, buckets, lines, snapshot].find((result) => result.error)
-  if (failed?.error) return { error: failed.error.message }
+  if (snapshot.error) return { error: snapshot.error.message }
 
-  const names = new Map((organisations.data ?? []).map((row) => [row.id as string, String(row.legal_name ?? "")]))
-  const countries = new Map((organisations.data ?? []).map((row) => [row.id as string, String(row.country ?? "")]))
-  const industryName = new Map((industries.data ?? []).map((row) => [row.id as string, String(row.name ?? "")]))
+  const names = new Map(organisations.map((row) => [row.id as string, String(row.legal_name ?? "")]))
+  const countries = new Map(organisations.map((row) => [row.id as string, String(row.country ?? "")]))
+  const industryName = new Map(industries.map((row) => [row.id as string, String(row.name ?? "")]))
   const industriesByOrg = new Map<string, string[]>()
-  for (const link of links.data ?? []) {
+  for (const link of links) {
     const name = industryName.get(link.industry_id as string)
     if (!name) continue
     const list = industriesByOrg.get(link.organisation_id as string) ?? []
@@ -53,7 +66,7 @@ export async function loadMandatePreview(organisationId: string, formData: FormD
     industriesByOrg.set(link.organisation_id as string, list)
   }
 
-  const previewInvoices: PreviewInvoice[] = (invoices.data ?? []).map((row) => {
+  const previewInvoices: PreviewInvoice[] = invoices.map((row) => {
     const sellerId = String(row.seller_organisation_id ?? "")
     const soldPrice = row.sold_price === null || row.sold_price === undefined ? null : asNumber(row.sold_price)
     return {
@@ -75,7 +88,7 @@ export async function loadMandatePreview(organisationId: string, formData: FormD
     }
   })
 
-  const previewLines: PreviewLine[] = (lines.data ?? []).map((row) => ({
+  const previewLines: PreviewLine[] = lines.map((row) => ({
     invoiceId: String(row.invoice_id),
     product: String(row.product ?? ""),
     unit: String(row.unit ?? ""),
@@ -83,7 +96,7 @@ export async function loadMandatePreview(organisationId: string, formData: FormD
   }))
 
   const bucketApr = new Map<string, number>()
-  for (const row of buckets.data ?? []) {
+  for (const row of buckets) {
     const apr = Number(row.apr)
     if (Number.isFinite(apr)) bucketApr.set(String(row.id), apr)
   }

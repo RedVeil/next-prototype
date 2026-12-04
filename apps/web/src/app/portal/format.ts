@@ -7,6 +7,12 @@ export function formatAmount(value: string | number | null | undefined): string 
   return new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount)
 }
 
+// Chart axes reserve a fixed width, so full amounts like "10,000,000.00 USD" get clipped.
+export function formatAxisAmount(value: number): string {
+  if (!Number.isFinite(value)) return "—"
+  return new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(value)
+}
+
 export function formatSignedAmount(value: number): string {
   if (!Number.isFinite(value)) return "—"
   const formatted = formatAmount(Math.abs(value))

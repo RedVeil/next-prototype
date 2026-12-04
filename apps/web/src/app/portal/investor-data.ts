@@ -3,6 +3,7 @@ import { readDisplayedFunds } from "@/portfolio/capture"
 import type { FeatureChoice } from "./market-query"
 import { roundMoney, toRlusd } from "@/app/sandbox/settle"
 import { featureChoicesByBucket, loadBucketFeatureLinks } from "@/lib/bucket-features"
+import { selectAll, selectIn } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import type { PortfolioPoint } from "./chart-model"
 import { formatGoods } from "./format"
@@ -167,9 +168,16 @@ export async function wonSaleRates(invoiceIds: string[]): Promise<Map<string, nu
   const rates = new Map<string, number>()
   if (ids.length === 0) return rates
   const supabase = createServiceClient()
-  const result = await supabase.from("invoice_offers").select("invoice_id, fx_rate").in("invoice_id", ids).eq("status", "won")
-  if (result.error) throw new Error(result.error.message)
-  for (const row of result.data ?? []) {
+  const data = await selectIn(ids, (chunk, from, to) =>
+    supabase
+      .from("invoice_offers")
+      .select("invoice_id, fx_rate")
+      .in("invoice_id", chunk)
+      .eq("status", "won")
+      .order("id")
+      .range(from, to),
+  )
+  for (const row of data) {
     const id = String(row.invoice_id)
     if (rates.has(id)) continue
     const rate = Number(row.fx_rate)
@@ -190,21 +198,25 @@ function moneyRows(rows: Map<string, number>): MoneyRow[] {
 }
 
 async function loadInvoices(supabase: ServiceClient, organisationId: string, repaid?: boolean) {
-  let query = supabase.from("organisation_invoices").select(invoiceColumns).eq("buyer_organisation_id", organisationId)
-  if (repaid !== undefined) query = query.eq("repaid", repaid)
-  const result = await query
-  if (result.error) throw new Error(result.error.message)
-  return (result.data ?? []) as InvoiceRow[]
+  const rows = await selectAll((from, to) => {
+    let query = supabase.from("organisation_invoices").select(invoiceColumns).eq("buyer_organisation_id", organisationId)
+    if (repaid !== undefined) query = query.eq("repaid", repaid)
+    return query.order("id").range(from, to)
+  })
+  return rows as unknown as InvoiceRow[]
 }
 
 async function loadSoldInvoices(supabase: ServiceClient, organisationId: string) {
-  const result = await supabase
-    .from("organisation_invoices")
-    .select(`${invoiceColumns}, buyer_organisation_id`)
-    .eq("seller_organisation_id", organisationId)
-    .not("buyer_organisation_id", "is", null)
-  if (result.error) throw new Error(result.error.message)
-  return (result.data ?? []) as SoldInvoiceRow[]
+  const rows = await selectAll((from, to) =>
+    supabase
+      .from("organisation_invoices")
+      .select(`${invoiceColumns}, buyer_organisation_id`)
+      .eq("seller_organisation_id", organisationId)
+      .not("buyer_organisation_id", "is", null)
+      .order("id")
+      .range(from, to),
+  )
+  return rows as unknown as SoldInvoiceRow[]
 }
 
 function loadMovements(): MovementRow[] {
@@ -214,9 +226,10 @@ function loadMovements(): MovementRow[] {
 async function organisationNames(supabase: ServiceClient, ids: string[]) {
   const unique = [...new Set(ids.filter((id) => id.length > 0))]
   if (unique.length === 0) return new Map<string, string>()
-  const result = await supabase.from("organisations").select("id, legal_name").in("id", unique)
-  if (result.error) throw new Error(result.error.message)
-  return new Map((result.data ?? []).map((row) => [row.id as string, row.legal_name as string]))
+  const rows = await selectIn(unique, (chunk, from, to) =>
+    supabase.from("organisations").select("id, legal_name").in("id", chunk).order("id").range(from, to),
+  )
+  return new Map(rows.map((row) => [row.id as string, row.legal_name as string]))
 }
 
 async function obligorNames(supabase: ServiceClient, rows: InvoiceRow[]) {
@@ -247,13 +260,16 @@ function invoiceLabels(row: InvoiceRow, obligorName: Map<string, string>, bucket
 async function invoiceGoods(supabase: ServiceClient, invoiceIds: string[]) {
   const goods = new Map<string, string>()
   if (invoiceIds.length === 0) return goods
-  const lineResult = await supabase
-    .from("organisation_invoice_lines")
-    .select("invoice_id, product, amount, unit")
-    .in("invoice_id", invoiceIds)
-  if (lineResult.error) throw new Error(lineResult.error.message)
+  const lines = await selectIn(invoiceIds, (chunk, from, to) =>
+    supabase
+      .from("organisation_invoice_lines")
+      .select("invoice_id, product, amount, unit")
+      .in("invoice_id", chunk)
+      .order("id")
+      .range(from, to),
+  )
   const grouped = new Map<string, { product: string; unit: string; amount: number }[]>()
-  for (const row of lineResult.data ?? []) {
+  for (const row of lines) {
     const invoiceId = row.invoice_id as string
     const list = grouped.get(invoiceId) ?? []
     list.push({ product: String(row.product ?? ""), unit: String(row.unit ?? ""), amount: num(row.amount) })
@@ -267,19 +283,22 @@ async function matchedBuckets(supabase: ServiceClient, organisationId: string, r
   const byInvoice = new Map<string, string[]>()
   const invoiceIds = rows.map((row) => String(row.id))
   if (invoiceIds.length === 0) return byInvoice
-  const invitations = await supabase
-    .from("auction_invitations")
-    .select("invoice_id, bucket_id")
-    .eq("investor_organisation_id", organisationId)
-    .in("invoice_id", invoiceIds)
-  if (invitations.error) throw new Error(invitations.error.message)
+  const invitations = await selectIn(invoiceIds, (chunk, from, to) =>
+    supabase
+      .from("auction_invitations")
+      .select("invoice_id, bucket_id")
+      .eq("investor_organisation_id", organisationId)
+      .in("invoice_id", chunk)
+      .order("id")
+      .range(from, to),
+  )
 
   const bucketIds = new Set<string>()
   for (const row of rows) {
     const id = String(row.buyer_bucket_id ?? "")
     if (id) bucketIds.add(id)
   }
-  for (const row of invitations.data ?? []) bucketIds.add(String(row.bucket_id))
+  for (const row of invitations) bucketIds.add(String(row.bucket_id))
   const names = new Map<string, string>()
   if (bucketIds.size > 0) {
     const buckets = await supabase.from("organisation_buckets").select("id, name").in("id", [...bucketIds])
@@ -299,7 +318,7 @@ async function matchedBuckets(supabase: ServiceClient, organisationId: string, r
     list.push(name)
     byInvoice.set(invoiceId, list)
   }
-  for (const row of invitations.data ?? []) add(String(row.invoice_id), String(row.bucket_id))
+  for (const row of invitations) add(String(row.invoice_id), String(row.bucket_id))
   for (const row of rows) {
     const id = String(row.buyer_bucket_id ?? "")
     if (id) add(String(row.id), id)

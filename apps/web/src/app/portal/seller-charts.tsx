@@ -1,9 +1,9 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { Bar, BarChart, CartesianGrid, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { Card } from "@/app/ui/card"
-import { formatAmount, formatApr, formatDateOnly } from "./format"
+import { formatAmount, formatApr, formatAxisAmount, formatDateOnly } from "./format"
 import { formatDays, formatUsd } from "./market-present"
 import { chartCategories, chartPalette } from "../chart-palette"
 import { rateHistogram, type MonthStack, type RoleBook, type RoleLensGroup } from "./company-stats"
@@ -232,7 +232,7 @@ export function DailyLines({
             />
             <YAxis
               tick={TICK}
-              tickFormatter={(value) => (ownScale ? formatApr(Number(value)) : formatValue(Number(value)))}
+              tickFormatter={(value) => (ownScale ? formatApr(Number(value)) : formatAxisAmount(Number(value)))}
               width={72}
               axisLine={false}
               tickLine={false}
@@ -424,7 +424,7 @@ function FaceHistogram({
           <BarChart data={points} margin={CHART_MARGIN}>
             <CartesianGrid stroke={GRID} vertical={false} />
             <XAxis dataKey="label" tick={TICK} interval={0} axisLine={false} tickLine={false} />
-            <YAxis tick={TICK} tickFormatter={(value) => formatUsd(Number(value))} width={AXIS_WIDTH} axisLine={false} tickLine={false} />
+            <YAxis tick={TICK} tickFormatter={(value) => formatAxisAmount(Number(value))} width={AXIS_WIDTH} axisLine={false} tickLine={false} />
             <Tooltip formatter={(_value, _name, item) => [formatUsd(asNumber(item.payload?.face)), binRange(item)]} contentStyle={tooltipStyle} />
             <Bar dataKey="face" name={label} fill={BLUE} radius={[BAR_RADIUS, BAR_RADIUS, 0, 0]} />
           </BarChart>
@@ -479,7 +479,7 @@ function ShareMonth({
             <BarChart data={points} margin={CHART_MARGIN}>
               <CartesianGrid stroke={GRID} vertical={false} />
               <XAxis dataKey="month" tick={TICK} tickFormatter={(value) => formatMonth(String(value))} interval={0} axisLine={false} tickLine={false} />
-              <YAxis tick={TICK} tickFormatter={(value) => formatValue(Number(value))} width={AXIS_WIDTH} axisLine={false} tickLine={false} />
+              <YAxis tick={TICK} tickFormatter={(value) => formatAxisAmount(Number(value))} width={AXIS_WIDTH} axisLine={false} tickLine={false} />
               <Tooltip
                 formatter={(value, name) => [formatValue(asNumber(value)), String(name)]}
                 labelFormatter={(value) => formatMonth(String(value))}
@@ -501,6 +501,7 @@ function ShareMonth({
         </div>
         <Legend
           selected={selected}
+          onToggle={onToggle}
           items={slices.map((slice) => ({
             id: slice.key,
             label: slice.label,
@@ -613,35 +614,119 @@ function sliceFill(color: string, selected: string[], id: string) {
   return `${color}55`
 }
 
+type LegendItem = { id?: string; label: string; color: string; swatch: "line" | "bar" }
+
+// Items are expected in order of importance; the rest go behind the "more" menu.
+const LEGEND_LIMIT = 10
+
 function Legend({
   items,
   note,
   selected = [],
+  onToggle,
 }: {
-  items: { id?: string; label: string; color: string; swatch: "line" | "bar" }[]
+  items: LegendItem[]
   note?: string
   selected?: string[]
+  onToggle?: (id: string) => void
 }) {
   const filtering = selected.length > 0
+  const isSelected = (item: LegendItem) => item.id !== undefined && selected.includes(item.id)
+  const overflow = items.slice(LEGEND_LIMIT)
+  // A selected item stays visible even when it ranks below the limit.
+  const shown = items.filter((item, index) => index < LEGEND_LIMIT || isSelected(item))
   return (
-    <div className={`mt-3 flex flex-wrap text-xs text-neutral-600 ${filtering ? "gap-2" : "gap-4"}`}>
-      {items.map((item) => {
-        const on = filtering && item.id !== undefined && selected.includes(item.id)
+    <div className={`mt-3 flex flex-wrap items-center text-xs text-neutral-600 ${filtering ? "gap-2" : "gap-4"}`}>
+      {shown.map((item) => {
+        const on = filtering && isSelected(item)
         const faded = filtering && !on
         return (
           <span
             key={item.id ?? item.label}
             className={`inline-flex items-center gap-2 ${filtering ? "rounded px-2 py-1" : ""} ${on ? "bg-neutral-900 font-medium text-white" : ""} ${faded ? "opacity-40" : ""}`}
           >
-            <span
-              className={item.swatch === "line" ? "inline-block h-0.5 w-4 rounded-full" : "inline-block size-2.5 rounded-sm"}
-              style={{ backgroundColor: on ? "#ffffff" : item.color }}
-            />
+            <LegendSwatch item={item} color={on ? "#ffffff" : item.color} />
             {item.label}
           </span>
         )
       })}
+      {overflow.length > 0 ? <LegendMore items={overflow} selected={selected} onToggle={onToggle} /> : null}
       {note ? <span>{note}</span> : null}
+    </div>
+  )
+}
+
+function LegendSwatch({ item, color }: { item: LegendItem; color: string }) {
+  return (
+    <span
+      className={item.swatch === "line" ? "inline-block h-0.5 w-4 rounded-full" : "inline-block size-2.5 shrink-0 rounded-sm"}
+      style={{ backgroundColor: color }}
+    />
+  )
+}
+
+function LegendMore({ items, selected, onToggle }: { items: LegendItem[]; selected: string[]; onToggle?: (id: string) => void }) {
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const listId = useId()
+
+  useEffect(() => {
+    if (!open) return
+    function onPointer(event: MouseEvent) {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
+    }
+    function onKey(event: KeyboardEvent) {
+      if (event.key === "Escape") setOpen(false)
+    }
+    document.addEventListener("mousedown", onPointer)
+    document.addEventListener("keydown", onKey)
+    return () => {
+      document.removeEventListener("mousedown", onPointer)
+      document.removeEventListener("keydown", onKey)
+    }
+  }, [open])
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((value) => !value)}
+        className="rounded border border-border px-2 py-1 font-medium text-neutral-700 hover:bg-neutral-50"
+      >
+        +{items.length} more
+      </button>
+      {open ? (
+        <ul id={listId} className="absolute top-full left-0 z-20 mt-1 max-h-64 w-72 overflow-y-auto rounded-md border border-border bg-white p-1 shadow-lg">
+          {items.map((item) => {
+            const on = item.id !== undefined && selected.includes(item.id)
+            const content = (
+              <>
+                <LegendSwatch item={item} color={item.color} />
+                <span className="min-w-0 truncate">{item.label}</span>
+              </>
+            )
+            const row = "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left"
+            return (
+              <li key={item.id ?? item.label}>
+                {onToggle && item.id !== undefined ? (
+                  <button
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => onToggle(item.id as string)}
+                    className={`${row} ${on ? "bg-neutral-900 font-medium text-white" : "hover:bg-neutral-50"}`}
+                  >
+                    {content}
+                  </button>
+                ) : (
+                  <span className={row}>{content}</span>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      ) : null}
     </div>
   )
 }

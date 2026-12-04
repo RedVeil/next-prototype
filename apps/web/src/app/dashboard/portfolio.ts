@@ -1,11 +1,24 @@
+import { daysUntilDue } from "@/app/match/match"
 import { loadUsdRate } from "@/app/match/rate"
 import { reservedXrp } from "@/app/sandbox/ledger"
 import { roundMoney, toRlusd } from "@/app/sandbox/settle"
+import { selectAll } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import { readDisplayedFunds } from "@/portfolio/capture"
 import { isValidClassicAddress } from "xrpl"
 
 const openRound = ["setup_pending", "open", "accepting", "submitted"]
+
+// Same cutoff as the Past Invoices table: a due date before today stays out of the balance.
+export function invoiceIsPast(due: string, today: string) {
+  const remaining = daysUntilDue(today, due)
+  return remaining !== null && remaining < 0
+}
+
+function invoiceIsCurrent(due: string, today: string) {
+  const remaining = daysUntilDue(today, due)
+  return remaining !== null && remaining >= 0
+}
 
 export type PortfolioParts = {
   availableCash: number
@@ -91,29 +104,42 @@ export async function loadPortfolio(organisationId: string): Promise<PortfolioPa
     readDisplayedFunds(supabase, organisationId),
     committedRlusd(supabase, organisationId),
     loadUsdRate(),
-    supabase
-      .from("organisation_invoices")
-      .select("id, face_value, currency")
-      .eq("buyer_organisation_id", organisationId)
-      .eq("repaid", false),
-    supabase
-      .from("organisation_invoices")
-      .select("id, face_value, currency, due_date, buyer_organisation_id")
-      .eq("seller_organisation_id", organisationId),
-    supabase.from("auction_rounds").select("invoice_id").eq("seller_organisation_id", organisationId).in("status", openRound),
+    selectAll((from, to) =>
+      supabase
+        .from("organisation_invoices")
+        .select("id, face_value, currency, due_date")
+        .eq("buyer_organisation_id", organisationId)
+        .eq("repaid", false)
+        .order("id")
+        .range(from, to),
+    ),
+    selectAll((from, to) =>
+      supabase
+        .from("organisation_invoices")
+        .select("id, face_value, currency, due_date, buyer_organisation_id")
+        .eq("seller_organisation_id", organisationId)
+        .order("id")
+        .range(from, to),
+    ),
+    selectAll((from, to) =>
+      supabase
+        .from("auction_rounds")
+        .select("invoice_id")
+        .eq("seller_organisation_id", organisationId)
+        .in("status", openRound)
+        .order("id")
+        .range(from, to),
+    ),
   ])
 
-  if (bought.error) throw new Error(bought.error.message)
-  if (seller.error) throw new Error(seller.error.message)
-  if (rounds.error) throw new Error(rounds.error.message)
-
-  const openInvoices = new Set((rounds.data ?? []).map((row) => row.invoice_id as string))
+  const openInvoices = new Set(rounds.map((row) => row.invoice_id as string))
   const boughtIds = new Set<string>()
   let omittedInvoices = 0
   let boughtInvoices = 0
-  for (const row of bought.data ?? []) {
+  for (const row of bought) {
     const id = row.id as string
     boughtIds.add(id)
+    if (invoiceIsPast(String(row.due_date ?? "").slice(0, 10), today)) continue
     const converted = faceRlusd(num(row.face_value), String(row.currency ?? ""), rate)
     if (converted === null) {
       omittedInvoices += 1
@@ -124,7 +150,7 @@ export async function loadPortfolio(organisationId: string): Promise<PortfolioPa
 
   let reservedInvoices = 0
   let availableInvoices = 0
-  for (const row of seller.data ?? []) {
+  for (const row of seller) {
     const invoice: FaceRow = {
       id: row.id as string,
       face: num(row.face_value),
@@ -133,8 +159,9 @@ export async function loadPortfolio(organisationId: string): Promise<PortfolioPa
       buyerId: typeof row.buyer_organisation_id === "string" ? row.buyer_organisation_id : "",
     }
     if (boughtIds.has(invoice.id)) continue
+    if (invoiceIsPast(invoice.due, today)) continue
     const inAuction = openInvoices.has(invoice.id)
-    const available = !invoice.buyerId && invoice.due >= today
+    const available = !invoice.buyerId && invoiceIsCurrent(invoice.due, today)
     if (!inAuction && !available) continue
     const converted = faceRlusd(invoice.face, invoice.currency, rate)
     if (converted === null) {

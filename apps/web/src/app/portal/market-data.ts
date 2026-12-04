@@ -1,4 +1,5 @@
 import { loadUsdRate } from "@/app/match/rate"
+import { selectAll } from "@/lib/supabase/batch"
 import { createServiceClient } from "@/lib/supabase/service"
 import {
   activeSelection,
@@ -88,30 +89,53 @@ async function loadRows(): Promise<Loaded> {
   const supabase = createServiceClient()
   const [organisations, industries, links, currencies, members, roles, invoices, buckets, rounds, lines] =
     await Promise.all([
-    supabase.from("organisations").select("id, legal_name, company_id, country, description, risk_score"),
-    supabase.from("industries").select("id, name"),
-    supabase.from("organisation_industries").select("organisation_id, industry_id"),
-    supabase.from("organisation_currencies").select("organisation_id, currency, use"),
-    supabase.from("organisation_members").select("id, organisation_id"),
-    supabase.from("membership_roles").select("member_id, role"),
-    supabase
-      .from("organisation_invoices")
-      .select(
-        "id, document_id, seller_organisation_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, created_at, repaid, repaid_date, repayment_amount, sold_price, sold_date, buyer_bucket_id",
+      selectAll((from, to) =>
+        supabase
+          .from("organisations")
+          .select("id, legal_name, company_id, country, description, risk_score")
+          .order("id")
+          .range(from, to),
       ),
-    supabase.from("organisation_buckets").select("id, apr"),
-    supabase.from("auction_rounds").select("invoice_id, status").in("status", [...OPEN_AUCTION]),
-    supabase.from("organisation_invoice_lines").select("invoice_id, product, unit, amount"),
-  ])
+      selectAll((from, to) => supabase.from("industries").select("id, name").order("id").range(from, to)),
+      selectAll((from, to) =>
+        supabase
+          .from("organisation_industries")
+          .select("organisation_id, industry_id")
+          .order("organisation_id")
+          .order("industry_id")
+          .range(from, to),
+      ),
+      selectAll((from, to) =>
+        supabase.from("organisation_currencies").select("organisation_id, currency, use").order("id").range(from, to),
+      ),
+      selectAll((from, to) => supabase.from("organisation_members").select("id, organisation_id").order("id").range(from, to)),
+      selectAll((from, to) => supabase.from("membership_roles").select("member_id, role").order("id").range(from, to)),
+      selectAll((from, to) =>
+        supabase
+          .from("organisation_invoices")
+          .select(
+            "id, document_id, seller_organisation_id, obligor_organisation_id, buyer_organisation_id, face_value, currency, risk_score, origination_date, due_date, created_at, repaid, repaid_date, repayment_amount, sold_price, sold_date, buyer_bucket_id",
+          )
+          .order("id")
+          .range(from, to),
+      ),
+      selectAll((from, to) => supabase.from("organisation_buckets").select("id, apr").order("id").range(from, to)),
+      selectAll((from, to) =>
+        supabase
+          .from("auction_rounds")
+          .select("invoice_id, status")
+          .in("status", [...OPEN_AUCTION])
+          .order("id")
+          .range(from, to),
+      ),
+      selectAll((from, to) =>
+        supabase.from("organisation_invoice_lines").select("invoice_id, product, unit, amount").order("id").range(from, to),
+      ),
+    ])
 
-  const failed = [organisations, industries, links, currencies, members, roles, invoices, buckets, rounds, lines].find(
-    (result) => result.error,
-  )
-  if (failed?.error) throw new Error(failed.error.message)
-
-  const industryName = new Map((industries.data ?? []).map((row) => [row.id as string, row.name as string]))
+  const industryName = new Map(industries.map((row) => [row.id as string, row.name as string]))
   const industriesByOrg = new Map<string, string[]>()
-  for (const link of links.data ?? []) {
+  for (const link of links) {
     const name = industryName.get(link.industry_id as string)
     if (!name) continue
     const list = industriesByOrg.get(link.organisation_id as string) ?? []
@@ -119,14 +143,14 @@ async function loadRows(): Promise<Loaded> {
     industriesByOrg.set(link.organisation_id as string, list)
   }
   const currenciesByOrg = new Map<string, string[]>()
-  for (const row of currencies.data ?? []) {
+  for (const row of currencies) {
     if (row.use !== "invoices") continue
     const list = currenciesByOrg.get(row.organisation_id as string) ?? []
     list.push(String(row.currency))
     currenciesByOrg.set(row.organisation_id as string, list)
   }
 
-  const organisationRows: MarketOrganisation[] = (organisations.data ?? []).map((row) => ({
+  const organisationRows: MarketOrganisation[] = organisations.map((row) => ({
     id: row.id as string,
     legalName: row.legal_name as string,
     companyId: row.company_id as string,
@@ -137,7 +161,7 @@ async function loadRows(): Promise<Loaded> {
     invoiceCurrencies: sortedUnique((currenciesByOrg.get(row.id as string) ?? []).map((code) => code.toUpperCase())),
   }))
 
-  const invoiceRows: MarketInvoice[] = (invoices.data ?? []).map((row) => ({
+  const invoiceRows: MarketInvoice[] = invoices.map((row) => ({
     id: row.id as string,
     documentId: row.document_id as string,
     sellerId: row.seller_organisation_id as string,
@@ -152,7 +176,7 @@ async function loadRows(): Promise<Loaded> {
     soldDate: dateOnly(row.sold_date) || null,
     buyerBucketId: (row.buyer_bucket_id as string | null) ?? null,
   }))
-  const statsInvoices: CompanyStatsInvoice[] = (invoices.data ?? []).map((row) => ({
+  const statsInvoices: CompanyStatsInvoice[] = invoices.map((row) => ({
     id: row.id as string,
     sellerId: row.seller_organisation_id as string,
     obligorId: row.obligor_organisation_id as string,
@@ -170,7 +194,7 @@ async function loadRows(): Promise<Loaded> {
     repaymentAmount: num(row.repayment_amount),
     buyerBucketId: typeof row.buyer_bucket_id === "string" ? row.buyer_bucket_id : null,
   }))
-  const lineRows: CompanyStatsLine[] = (lines.data ?? []).map((row) => ({
+  const lineRows: CompanyStatsLine[] = lines.map((row) => ({
     invoiceId: String(row.invoice_id),
     product: String(row.product ?? ""),
     unit: String(row.unit ?? ""),
@@ -178,24 +202,24 @@ async function loadRows(): Promise<Loaded> {
   }))
 
   const bucketApr = new Map<string, number>()
-  for (const row of buckets.data ?? []) bucketApr.set(row.id as string, num(row.apr))
+  for (const row of buckets) bucketApr.set(row.id as string, num(row.apr))
 
   const investorMembers = new Set<string>()
   const sellerMembers = new Set<string>()
-  for (const row of roles.data ?? []) {
+  for (const row of roles) {
     if (row.role === "investor") investorMembers.add(row.member_id as string)
     if (row.role === "seller") sellerMembers.add(row.member_id as string)
   }
   const investorIds = new Set<string>()
   const sellerIds = new Set<string>()
-  for (const member of members.data ?? []) {
+  for (const member of members) {
     const organisationId = member.organisation_id as string
     if (investorMembers.has(member.id as string)) investorIds.add(organisationId)
     if (sellerMembers.has(member.id as string)) sellerIds.add(organisationId)
   }
 
   const openAuctionIds = new Set<string>()
-  for (const row of rounds.data ?? []) {
+  for (const row of rounds) {
     const invoiceId = String(row.invoice_id ?? "")
     if (invoiceId && OPEN_AUCTION.has(String(row.status ?? ""))) openAuctionIds.add(invoiceId)
   }
@@ -204,7 +228,7 @@ async function loadRows(): Promise<Loaded> {
     organisations: organisationRows,
     investorIds,
     sellerIds,
-    industryNames: sortedUnique((industries.data ?? []).map((row) => String(row.name))),
+    industryNames: sortedUnique(industries.map((row) => String(row.name))),
     invoices: invoiceRows,
     statsInvoices,
     lines: lineRows,

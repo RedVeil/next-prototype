@@ -6,11 +6,21 @@ import { loadCompanyBooksPanel } from "../dashboard/panels"
 import { companyBookStats, type CompanyBooksData, type CompanyStatsInput } from "./company-stats"
 import { CompanyBooksView } from "./company-stats-view"
 
-export function CompanyStatsLink({ id, invoiceIds, children }: { id: string; invoiceIds?: string[]; children: ReactNode }) {
+export function CompanyStatsLink({
+  id,
+  invoiceIds,
+  className = "",
+  children,
+}: {
+  id: string
+  invoiceIds?: string[]
+  className?: string
+  children: ReactNode
+}) {
   const [open, setOpen] = useState(false)
   return (
     <>
-      <button type="button" onClick={() => setOpen(true)} className="font-medium text-neutral-900 underline">
+      <button type="button" onClick={() => setOpen(true)} className={`font-medium text-neutral-900 underline ${className}`}>
         {children}
       </button>
       {open ? <CompanyStatsModal id={id} invoiceIds={invoiceIds} onClose={() => setOpen(false)} /> : null}

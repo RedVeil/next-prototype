@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react"
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts"
 import { Card } from "@/app/ui/card"
-import { formatApr } from "./format"
+import { formatApr, formatAxisAmount } from "./format"
 import { CompanyStatsLink } from "./company-stats-modal"
 import { formatDays, formatScore, formatUsd } from "./market-present"
 import { DailyLines } from "./seller-charts"
@@ -15,6 +15,7 @@ const checkHead = "w-[1%] whitespace-nowrap px-4 py-3 text-left font-medium"
 const checkCell = "w-[1%] whitespace-nowrap px-4 py-3"
 const nameHead = "px-4 py-3 text-left font-medium"
 const nameCell = "px-4 py-3 whitespace-nowrap"
+const nameWrap = "flex max-w-72 items-center gap-2"
 const textHead = "w-[1%] whitespace-nowrap px-4 py-3 text-left font-medium"
 const textCell = "w-[1%] whitespace-nowrap px-4 py-3"
 const numHead = "w-[1%] whitespace-nowrap px-4 py-3 text-right font-medium"
@@ -73,11 +74,11 @@ export function MarketCompanies({
                 <th className={textHead}>Role</th>
                 <th className={numHead}>Face value</th>
                 <th className={numHead}>Share</th>
-                <th className={numHead}>Sold face value</th>
-                <th className={numHead}>Matured face value repaid</th>
+                <th className={numHead}>Sold face<br />value</th>
+                <th className={numHead}>Matured face<br />value repaid</th>
                 <th className={numHead}>Overdue</th>
                 <th className={numHead}>Median APR</th>
-                <th className={numHead}>Tenor at sale</th>
+                <th className={numHead}>Tenor<br />at sale</th>
                 <th className={numHead}>Risk</th>
               </tr>
             </thead>
@@ -97,12 +98,12 @@ export function MarketCompanies({
                       />
                     </td>
                     <td className={nameCell}>
-                      <span className="inline-flex items-center gap-2">
+                      <span className={nameWrap} title={company.legalName}>
                         <span
                           className="inline-block size-2.5 shrink-0 rounded-sm"
                           style={{ backgroundColor: checked ? COLORS[index % COLORS.length] : "transparent" }}
                         />
-                        <CompanyStatsLink id={company.id} invoiceIds={company.invoiceIds}>
+                        <CompanyStatsLink id={company.id} invoiceIds={company.invoiceIds} className="min-w-0 truncate text-left">
                           {company.legalName}
                         </CompanyStatsLink>
                       </span>
@@ -170,20 +171,20 @@ function Comparison({
               <th className={nameHead}>Company</th>
               <th className={numHead}>Face value</th>
               <th className={numHead}>Share</th>
-              <th className={numHead}>Sold face value</th>
-              <th className={numHead}>Matured face value repaid</th>
+              <th className={numHead}>Sold face<br />value</th>
+              <th className={numHead}>Matured face<br />value repaid</th>
               <th className={numHead}>Overdue</th>
               <th className={numHead}>Median APR</th>
-              <th className={numHead}>Tenor at sale</th>
+              <th className={numHead}>Tenor<br />at sale</th>
             </tr>
           </thead>
           <tbody>
             {chosen.map((item) => (
               <tr key={item.company.id} className="border-b border-border last:border-0">
                 <td className={nameCell}>
-                  <span className="inline-flex items-center gap-2">
+                  <span className={nameWrap} title={item.company.legalName}>
                     <span className="inline-block size-2.5 shrink-0 rounded-sm" style={{ backgroundColor: item.color }} />
-                    {item.company.legalName}
+                    <span className="min-w-0 truncate">{item.company.legalName}</span>
                   </span>
                 </td>
                 <td className={numCell}>{formatUsd(item.company.face)}</td>
@@ -280,7 +281,7 @@ function GroupedBins({
           <BarChart data={rows} margin={{ top: 8, right: 8, left: 8, bottom: 0 }}>
             <CartesianGrid stroke="#e7e5e4" vertical={false} />
             <XAxis dataKey="label" tick={{ fill: "#737373", fontSize: 11 }} interval={0} axisLine={false} tickLine={false} />
-            <YAxis tick={{ fill: "#737373", fontSize: 11 }} tickFormatter={(value) => formatUsd(Number(value))} width={72} axisLine={false} tickLine={false} />
+            <YAxis tick={{ fill: "#737373", fontSize: 11 }} tickFormatter={(value) => formatAxisAmount(Number(value))} width={72} axisLine={false} tickLine={false} />
             <Tooltip formatter={(value, name) => [formatUsd(typeof value === "number" ? value : Number(value)), String(name)]} contentStyle={{ fontSize: 12, borderColor: "#e7e5e4" }} />
             {companies.map((item) => (
               <Bar key={item.company.id} dataKey={item.company.id} name={item.company.legalName} fill={item.color} />
