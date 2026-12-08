@@ -225,5 +225,5 @@ export async function signupWithWallet(address: string, payload: WalletSignPaylo
 export async function logoutWallet() {
   const store = await cookies()
   store.delete(portalUserCookie)
-  redirect("/")
+  redirect("/login")
 }

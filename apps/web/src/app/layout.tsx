@@ -14,8 +14,11 @@ const geistMono = Geist_Mono({
 })
 
 export const metadata: Metadata = {
-  title: "Antecipa",
-  description: "Sign in with Xaman",
+  title: {
+    default: "Antecipa",
+    template: "%s · Antecipa",
+  },
+  description: "The first on-chain invoice market, built on the XRP Ledger.",
 }
 
 function walletNetwork(): "mainnet" | "testnet" | "devnet" {

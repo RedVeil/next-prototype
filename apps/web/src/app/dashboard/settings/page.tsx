@@ -18,7 +18,7 @@ export default async function SettingsPage() {
   }
 
   if (detail) return <DashboardError detail={detail} />
-  if (!session) redirect("/")
+  if (!session) redirect("/login")
 
   const supabase = createServiceClient()
   const { data, error } = await supabase

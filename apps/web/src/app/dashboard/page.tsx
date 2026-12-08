@@ -15,6 +15,6 @@ export default async function DashboardPage() {
   }
 
   if (detail) return <DashboardError detail={detail} />
-  if (!session) redirect("/")
+  if (!session) redirect("/login")
   return <DashboardView session={session} />
 }

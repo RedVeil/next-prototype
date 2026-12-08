@@ -78,7 +78,7 @@ export function SignupPanel() {
         >
           {pending ? "Creating" : address ? "Create account" : "Connect with Xaman"}
         </button>
-        <Link href="/" className="text-sm text-muted underline">
+        <Link href="/login" className="text-sm text-muted underline">
           Back to log in
         </Link>
       </div>

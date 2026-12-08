@@ -12,7 +12,7 @@ export default async function CompanyStatsPage({ params }: { params: Promise<{ i
   const user = await requireUser()
   if (!("session" in user)) {
     const admin = await requireAdmin()
-    if (!("ok" in admin)) redirect("/")
+    if (!("ok" in admin)) redirect("/login")
   }
 
   const { id } = await params
